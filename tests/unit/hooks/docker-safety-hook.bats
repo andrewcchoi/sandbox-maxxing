@@ -1406,3 +1406,91 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
   # Was ~18 s when every token forked; now well under a second.
   [ $((SECONDS - start)) -lt 3 ]
 }
+
+# --- Issue #398: literal values, cd, and options after substitutions ---
+# Same shape as the issue's t(): the command runs in /home/user/project.
+
+cwd_hook_input() { printf '%b' "$1" | jq -Rs '{cwd:"/home/user/project",tool_name:"Bash",tool_input:{command:.}}'; }
+
+# hook_decision CMD: sets $decision to ask or pass, $output to the raw output
+hook_decision() {
+  local input
+  input=$(cwd_hook_input "$1")
+  run bash "$HOOK_SCRIPT" <<< "$input"
+  [ "$status" -eq 0 ]
+  if [ -z "$output" ]; then decision=pass; else
+    decision=$(printf '%s' "$output" | jq -r '.hookSpecificOutput.permissionDecision')
+  fi
+}
+
+@test "docker-safety-hook: issue 398 row 1: relative ./src mount passes" {
+  require_command jq
+  hook_decision 'docker run --rm -v ./src:/app/src:ro img python x.py'
+  [ "$decision" = pass ]
+}
+
+@test "docker-safety-hook: issue 398 row 2: absolute /tmp/scratch mount passes" {
+  require_command jq
+  hook_decision 'docker run --rm -v /tmp/scratch/a.py:/a.py:ro img python /a.py'
+  [ "$decision" = pass ]
+}
+
+@test "docker-safety-hook: issue 398 row 3: cd to literal dir then ./src passes" {
+  require_command jq
+  hook_decision 'cd /home/user/project; docker run --rm -v ./src:/app/src:ro img python x.py'
+  [ "$decision" = pass ]
+}
+
+@test "docker-safety-hook: issue 398 row 4: cd to literal dir then \$PWD/src passes" {
+  require_command jq
+  hook_decision 'cd /home/user/project; docker run --rm -v "$PWD/src:/app/src:ro" img python x.py'
+  [ "$decision" = pass ]
+}
+
+@test "docker-safety-hook: issue 398 row 5: literal S= then \$S/a.py passes" {
+  require_command jq
+  hook_decision 'S=/tmp/scratch; docker run --rm -v $S/a.py:/a.py:ro img python /a.py'
+  [ "$decision" = pass ]
+}
+
+@test "docker-safety-hook: issue 398 row 6: S=/ then \$S asks" {
+  require_command jq
+  hook_decision 'S=/; docker run --rm -v $S:/host img sh'
+  [ "$decision" = ask ]
+  assert_output_contains "Privileged"
+}
+
+@test "docker-safety-hook: issue 398 row 7: literal / mount asks" {
+  require_command jq
+  hook_decision 'docker run --rm -v /:/host img sh'
+  [ "$decision" = ask ]
+  assert_output_contains "Privileged"
+}
+
+@test "docker-safety-hook: issue 398 row 8: \$(id -u) does not hide a later / mount" {
+  require_command jq
+  hook_decision 'docker run --rm --user $(id -u) -v /:/host img sh'
+  [ "$decision" = ask ]
+  assert_output_contains "Privileged"
+}
+
+@test "docker-safety-hook: issue 398 row 9: backticks do not hide a later / mount" {
+  require_command jq
+  hook_decision 'docker run --rm --user `id -u` -v /:/host img sh'
+  [ "$decision" = ask ]
+  assert_output_contains "Privileged"
+}
+
+@test "docker-safety-hook: issue 398 row 10: two substitutions do not hide --privileged" {
+  require_command jq
+  hook_decision 'docker run --rm --user $(id -u):$(id -g) --privileged img sh'
+  [ "$decision" = ask ]
+  assert_output_contains "Privileged"
+}
+
+@test "docker-safety-hook: issue 398 row 11: quoted substitution does not hide the docker socket" {
+  require_command jq
+  hook_decision 'docker run --rm --name "$(date +%s)" -v /var/run/docker.sock:/var/run/docker.sock img sh'
+  [ "$decision" = ask ]
+  assert_output_contains "Privileged"
+}
