@@ -184,6 +184,297 @@ is_mgmt_group() {
     return 1
 }
 
+# Split shell text into simple-command segments, one POSIX awk pass.
+# Output (all fields tab-separated):
+#   G <taint> <case-in-substitution>      first line, global flags
+#   P <n> <text>                          original text of placeholder $[n]
+#   U <name>                              from here on, <name> is unknown
+#   W                                     from here on, the cwd is unknown
+#   S <kind> <list> <pos> <chain> <sq> <mut>, then a line of tokens and a
+#     line of the same tokens lowercased. kind C = top-level command that
+#     runs in this shell, N = nested (subshell, substitution, quoted code,
+#     pipeline, background). list/pos/chain place it in its and-or list
+#     (chain=1: every connector before it in the list is &&). sq=1: code
+#     that came from single quotes (sh -c '...'), where this shell's
+#     variables don't apply. mut: A assignment-only, C cd, E export,
+#     X unset, - none.
+# Segments are printed in execution order: a $(...) is printed before the
+# command it belongs to. Only segments with a docker token, or a C segment
+# that changes a variable or the cwd, are printed.
+# A command substitution, backtick span, <(...) or ${...} with an operator
+# becomes the opaque placeholder $[n] in its token, so the docker command
+# around it is read as a whole; its contents are tokenized on their own as
+# nested code. $[0] is a literal (quoted or escaped) dollar sign.
+tokenize_shell() {
+    awk '
+    function isassign(w) { return w ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/ }
+    function addc(c) { TOK = TOK c; HAVE = 1 }
+    function flushtok() {
+        if (!HAVE) return
+        if (TOK == "") TOK = "\"\""
+        gsub(/[\t\n]/, " ", TOK)
+        SEG = (NT ? SEG "\t" : "") TOK; NT++
+        TOK = ""; HAVE = 0
+    }
+    function newsub(text) {
+        NSUB++; gsub(/[\t\n]/, " ", text)
+        MAPS = MAPS "P\t" NSUB "\t" text "\n"
+        return "$[" NSUB "]"
+    }
+    # s[i] is the first char after "(". Returns the index of the matching
+    # ")" (n + 1 if unbalanced). Quotes, backticks, $(...) inside double
+    # quotes and comments are skipped.
+    function match_paren(s, i, n,   c, q, d, ws) {
+        d = 1; q = ""; ws = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (q == "\047") { if (c == "\047") q = ""; i++; continue }
+            if (q == "\"") {
+                if (c == "\\") { i += 2; continue }
+                if (c == "\"") q = ""
+                else if (c == "`") i = match_bq(s, i + 1, n)
+                else if (c == "$" && substr(s, i + 1, 1) == "(") i = match_paren(s, i + 2, n)
+                i++; continue
+            }
+            if (c == "\\") { i += 2; ws = 0; continue }
+            if (c == "\047" || c == "\"") { q = c; i++; ws = 0; continue }
+            if (c == "`") { i = match_bq(s, i + 1, n) + 1; ws = 0; continue }
+            if (c == "#" && ws) { while (i <= n && substr(s, i, 1) != "\n") i++; continue }
+            if (c == "(") d++
+            else if (c == ")") { d--; if (d == 0) return i }
+            ws = (c ~ /[ \t\n;&|()]/)
+            i++
+        }
+        return n + 1
+    }
+    function match_bq(s, i, n,   c) {
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (c == "\\") { i += 2; continue }
+            if (c == "`") return i
+            i++
+        }
+        return n + 1
+    }
+    # s[i] is the first char after "${"; returns the index of the matching "}".
+    function match_brace(s, i, n,   c, q, d) {
+        d = 1; q = ""
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (q == "\047") { if (c == "\047") q = ""; i++; continue }
+            if (c == "\\") { i += 2; continue }
+            if (q == "\"" && c == "\"") { q = ""; i++; continue }
+            if (q == "" && (c == "\047" || c == "\"")) { q = c; i++; continue }
+            if (c == "`") { i = match_bq(s, i + 1, n) + 1; continue }
+            if (c == "$" && substr(s, i + 1, 1) == "(") { i = match_paren(s, i + 2, n) + 1; continue }
+            if (c == "$" && substr(s, i + 1, 1) == "{") { d++; i += 2; continue }
+            if (c == "}" && q == "") { d--; if (d == 0) return i }
+            i++
+        }
+        return n + 1
+    }
+    function unbq(x,   out, k, c, m) {
+        out = ""; m = length(x)
+        for (k = 1; k <= m; k++) {
+            c = substr(x, k, 1)
+            if (c == "\\" && substr(x, k + 1, 1) ~ /[$`\\]/) { k++; c = substr(x, k, 1) }
+            out = out c
+        }
+        return out
+    }
+    # s[i] == "$". Sets RT to the token text; returns the last index used.
+    function dollar(s, i, n, sq, ph,   c2, j, inner, t) {
+        c2 = substr(s, i + 1, 1)
+        if (c2 == "(") {
+            if (substr(s, i + 2, 1) == "(") TAINT = 1
+            j = match_paren(s, i + 2, n)
+            inner = substr(s, i + 2, j - i - 2)
+            if (inner ~ /(^|[^A-Za-z0-9_])case([^A-Za-z0-9_]|$)/) CASESUB = 1
+            t = newsub("$(" inner ")")
+            nest(inner, sq, 0)
+            RT = t; return j
+        }
+        if (c2 == "{") {
+            j = match_brace(s, i + 2, n)
+            inner = substr(s, i + 2, j - i - 2)
+            if (inner ~ /^[A-Za-z_][A-Za-z0-9_]*$/) { RT = "${" inner "}"; return j }
+            if (index(inner, "=")) TAINT = 1
+            t = newsub("${" inner "}")
+            if (inner ~ /[$`]/) nest(inner, sq, 0)
+            RT = t; return j
+        }
+        if (c2 == "[" && !ph) TAINT = 1
+        RT = "$"; return i
+    }
+    function bquote(s, i, n, sq,   j, inner, t) {
+        j = match_bq(s, i + 1, n)
+        inner = substr(s, i + 1, j - i - 1)
+        t = newsub("`" inner "`")
+        nest(unbq(inner), sq, 0)
+        RT = t; return j
+    }
+    # Double-quoted string starting after the opening quote at s[i].
+    # Its text joins the current token; the string is also tokenized as
+    # code of its own (sh -c "...") with substitutions already replaced.
+    function dquote(s, i, n, sq,   c, c2, qb) {
+        qb = ""; HAVE = 1
+        for (; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c == "\"") break
+            if (c == "\\") {
+                c2 = substr(s, i + 1, 1); i++
+                if (c2 == "\n") continue
+                if (c2 == "$") { addc("$[0]"); qb = qb "$[0]"; continue }
+                if (c2 == "\"" || c2 == "\\" || c2 == "`") { addc(c2); qb = qb c2; continue }
+                addc("\\" c2); qb = qb "\\" c2; continue
+            }
+            if (c == "$") { i = dollar(s, i, n, sq, 0); addc(RT); qb = qb RT; continue }
+            if (c == "`") { i = bquote(s, i, n, sq); addc(RT); qb = qb RT; continue }
+            addc(c); qb = qb c
+        }
+        nest(qb, sq, 1)
+        return i
+    }
+    function emit(kind,   k, d, j, cw, w, base, mut, name, lseg) {
+        NT = split(SEG, TK, "\t")
+        d = 0; lseg = ""
+        for (k = 1; k <= NT; k++) {
+            LT[k] = tolower(TK[k]); lseg = (k > 1 ? lseg "\t" : "") LT[k]
+            if (!d) {
+                base = LT[k]; sub(/^.*\//, "", base)
+                if (base == "docker" || base == "docker-compose") d = k
+            }
+        }
+        if (!d) d = NT + 1
+        j = 1; while (j < d && isassign(TK[j])) j++
+        cw = j; while (cw < d && (LT[cw] == "!" || LT[cw] == "time" || LT[cw] == "-p")) cw++
+        mut = "-"
+        if (cw < d) {
+            w = LT[cw]
+            if (w ~ /^(eval|source|\.|read|mapfile|readarray|getopts|let|declare|typeset|local|readonly|set|shopt|trap|alias|builtin|command|exec|env|pushd|popd|dirs|coproc|function|for|while|until|select|if|case|\{|\[\[|wait|enable|fc)$/ || w ~ /\/env$/) TAINT = 1
+            if (w == "printf" && cw < NT && TK[cw + 1] ~ /^-/) TAINT = 1
+            if (w == "export" || w == "unset") {
+                for (k = cw + 1; k < d; k++) {
+                    if (TK[k] ~ /^-/ && w == "export") TAINT = 1
+                    if (TK[k] ~ /^IFS(\+?=|$)/) TAINT = 1
+                }
+            }
+            if (kind == "C" && cw == 1) {
+                if (w == "cd") mut = "C"
+                else if (w == "export") mut = "E"
+                else if (w == "unset") mut = "X"
+            }
+        } else if (kind == "C" && j == NT + 1) mut = "A"
+        for (k = 1; k < d; k++) {
+            if (TK[k] ~ /^IFS\+?=/) TAINT = 1
+            if (TK[k] ~ /^[A-Za-z_][A-Za-z0-9_]*\[/ && TK[k] ~ /\]\+?=/) TAINT = 1
+            if (mut == "A" || ((mut == "E" || mut == "X") && k > cw)) continue
+            if (isassign(TK[k])) {
+                name = TK[k]; sub(/\+?=.*/, "", name); OUT = OUT "U\t" name "\n"
+            } else if (k > cw && LT[cw] == "unset" && TK[k] ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                OUT = OUT "U\t" TK[k] "\n"
+            } else if ((LT[k] == "cd" || LT[k] ~ /\/cd$/) && !(mut == "C" && k == 1)) {
+                OUT = OUT "W\n"
+            }
+        }
+        if (d <= NT || mut != "-")
+            OUT = OUT "S\t" kind "\t" LIST "\t" POS "\t" CHAIN "\t" SQ "\t" mut "\n" SEG "\n" lseg "\n"
+    }
+    function endseg(term,   kind) {
+        flushtok()
+        if (NT > 0) {
+            kind = (NESTED || DEPTH > 0 || PIPEIN || term == "|" || term == "&") ? "N" : "C"
+            emit(kind); PEND = 0
+        } else if (term == ";" && PEND) {
+            return    # newline right after && || |: the list goes on
+        }
+        SEG = ""; NT = 0
+        if (term == "|") { PIPEIN = 1; PEND = 1; return }
+        PIPEIN = 0
+        if (term == ";" || term == "&") { LIST = ++LISTID; POS = 0; CHAIN = 1; PEND = 0 }
+        else if (term == "&&") { POS++; PEND = 1 }
+        else if (term == "||") { POS++; CHAIN = 0; PEND = 1 }
+    }
+    # Tokenize nested code (only if it mentions docker: nested code runs in
+    # a subshell or child shell, so it cannot change this shell).
+    function nest(text, sq, ph,   t, sSEG, sNT, sTOK, sHAVE, sLIST, sPOS, sCHAIN, sPIPE, sPEND, sDEPTH, sNEST, sSQ) {
+        t = text; gsub(/[\\"\047]/, "", t)
+        if (tolower(t) !~ /docker/) return
+        sSEG = SEG; sNT = NT; sTOK = TOK; sHAVE = HAVE; sLIST = LIST; sPOS = POS
+        sCHAIN = CHAIN; sPIPE = PIPEIN; sPEND = PEND; sDEPTH = DEPTH; sNEST = NESTED; sSQ = SQ
+        tokenize(text, 1, sq, ph)
+        SEG = sSEG; NT = sNT; TOK = sTOK; HAVE = sHAVE; LIST = sLIST; POS = sPOS
+        CHAIN = sCHAIN; PIPEIN = sPIPE; PEND = sPEND; DEPTH = sDEPTH; NESTED = sNEST; SQ = sSQ
+    }
+    function tokenize(s, nested, sq, ph,   n, i, c, c2, j, inner, t) {
+        SEG = ""; NT = 0; TOK = ""; HAVE = 0
+        LIST = ++LISTID; POS = 0; CHAIN = 1; PIPEIN = 0; PEND = 0; DEPTH = 0
+        NESTED = nested; SQ = sq
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c == "\\") {
+                c2 = substr(s, i + 1, 1); i++
+                if (c2 == "\n" || c2 == "") continue
+                if (c2 == "$") addc("$[0]"); else addc(c2)
+                continue
+            }
+            if (c == "\047") {
+                for (j = i + 1; j <= n && substr(s, j, 1) != "\047"; j++) ;
+                inner = substr(s, i + 1, j - i - 1)
+                nest(inner, 1, 0)
+                t = inner; gsub(/\$/, "$[0]", t); addc(t)
+                i = j; continue
+            }
+            if (c == "\"") { i = dquote(s, i + 1, n, sq); continue }
+            if (c == "`") { i = bquote(s, i, n, sq); addc(RT); continue }
+            if (c == "$") { i = dollar(s, i, n, sq, ph); addc(RT); continue }
+            if ((c == "<" || c == ">") && substr(s, i + 1, 1) == "(") {
+                j = match_paren(s, i + 2, n)
+                inner = substr(s, i + 2, j - i - 2)
+                t = newsub(c "(" inner ")")
+                nest(inner, sq, 0)
+                addc(t); i = j; continue
+            }
+            if (c == "#" && !HAVE) {
+                while (i < n && substr(s, i + 1, 1) != "\n") i++
+                continue
+            }
+            if (c == " " || c == "\t") { flushtok(); continue }
+            if (c == "\n" || c == ";") { endseg(";"); continue }
+            if (c == "&") {
+                c2 = substr(s, i + 1, 1)
+                if (c2 == "&") { endseg("&&"); i++; continue }
+                if (c2 == ">" || TOK ~ /[<>]$/) { addc(c); continue }
+                endseg("&"); continue
+            }
+            if (c == "|") {
+                c2 = substr(s, i + 1, 1)
+                if (c2 == "|") { endseg("||"); i++; continue }
+                if (TOK ~ />$/) { addc(c); continue }
+                if (c2 == "&") i++
+                endseg("|"); continue
+            }
+            if (c == "(") {
+                if (substr(s, i + 1, 1) == "(") TAINT = 1
+                if (HAVE && TOK ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=$/) TAINT = 1
+                for (j = i + 1; j <= n && substr(s, j, 1) ~ /[ \t]/; j++) ;
+                if (substr(s, j, 1) == ")") TAINT = 1
+                endseg("("); DEPTH++; continue
+            }
+            if (c == ")") { endseg(")"); if (DEPTH > 0) DEPTH--; continue }
+            addc(c)
+        }
+        endseg(";")
+    }
+    { buf = buf $0 "\n" }
+    END {
+        TAINT = 0; CASESUB = 0; NSUB = 0; LISTID = 0; OUT = ""; MAPS = ""
+        tokenize(buf, 0, 0, 0)
+        printf "G\t%d\t%d\n%s%s", TAINT, CASESUB, MAPS, OUT
+    }'
+}
+
 # Lexically normalize a path (collapse //, resolve . and ..) so `//`, `/.`,
 # `/x/..` all compare equal to `/`. Falls back to the raw value without realpath.
 norm_path() {
@@ -208,71 +499,309 @@ is_sensitive_path() {
     return 1
 }
 
-# Turn a mount source into an absolute host path where we can know it:
-#   ~, $HOME, ${HOME}, $PWD, ${PWD} expand; ./x, ../x, x/y resolve against the
-#   command's cwd. Prints nothing for a named volume (no slash, no leading dot).
-# Returns 1 when the source can't be known statically (other $VARs, backticks,
-# or empty, which is what a split-off $(...) leaves behind), so it prompts.
-expand_src() {
-    local src="$1"
-    # Glob/brace characters: the shell may rewrite the path, so ask.
-    # Only the braces of a leading ${HOME}/${PWD} are exempt; check the rest.
-    local rest="${src#\$\{HOME\}}"; rest="${rest#\$\{PWD\}}"
-    case "$rest" in *'*'*|*'?'*|*'['*|*'{'*) return 1 ;; esac
-    # Relative and variable sources are only trusted when nothing earlier in
-    # the command line (cd, export, VAR=...) could have changed cwd/HOME/PWD.
-    if [ "$CTX_UNTRUSTED" = "1" ]; then
-        case "$src" in /*) ;; *) case "$src" in *[/.~'$']*) return 1 ;; esac ;; esac
-    fi
-    # Expand only exact names: $HOME, $HOME/..., never $HOMEX or ~user.
-    case "$src" in
-        "~"|"~/"*) src="$HOME${src#\~}" ;;
-        "~"*) return 1 ;;
-        '${HOME}'|'${HOME}/'*) src="$HOME${src#\$\{HOME\}}" ;;
-        '$HOME'|'$HOME/'*) src="$HOME${src#\$HOME}" ;;
-        '${PWD}'|'${PWD}/'*) src="$HOOK_CWD${src#\$\{PWD\}}" ;;
-        '$PWD'|'$PWD/'*) src="$HOOK_CWD${src#\$PWD}" ;;
-    esac
-    case "$src" in ""|*'$'*|*'`'*) return 1 ;; esac
-    case "$src" in
-        /*) printf '%s\n' "$src" ;;
-        .*|*/*) printf '%s\n' "$HOOK_CWD/$src" ;;
-        *) ;;  # named volume
-    esac
-    return 0
-}
-
-# Check both the lexical form (//, /x/.., /.) and the symlink-resolved form.
-# Sources that can't be resolved statically count as sensitive.
-is_sensitive_src() {
-    local path lex res
-    path=$(expand_src "$1") || return 0
-    [ -n "$path" ] || return 1
-    lex=$(norm_path "$path"); is_sensitive_path "$lex" && return 0
-    res=$(resolved_path "$path"); [ -n "$res" ] && is_sensitive_path "$res" && return 0
+# Absolute host path: check both the lexical form (//, /x/.., /.) and the
+# symlink-resolved form.
+is_sensitive_abs() {
+    local lex res
+    lex=$(norm_path "$1"); is_sensitive_path "$lex" && return 0
+    res=$(resolved_path "$1"); [ -n "$res" ] && is_sensitive_path "$res" && return 0
     case "$(lc "${res:-$lex}")" in *docker.sock) return 0 ;; esac
     return 1
 }
 
-# Mount source (text before the first ':' of a -v/--volume value) that grants
-# host-level access, or anything mounting the docker socket.
+# --- Literal value tracking -------------------------------------------------
+# Two views of the shell state. View 0: what holds after every statement seen
+# so far, whichever way && / || went. View 1: what holds for a command whose
+# list so far is all &&, so everything before it in the list ran and
+# succeeded. Variables: parallel arrays of names, values and known flags
+# (bash 3.2: no associative arrays). A variable that was never assigned, or
+# was changed in a way we can't follow, is unknown. The cwd is a set of
+# candidates (a `cd /x;` that may fail adds /x and keeps the old one).
+VN=(); V0=(); K0=(); V1=(); K1=()
+C0=("$HOOK_CWD"); CU0=0; C1=("$HOOK_CWD"); CU1=0
+HOME_UNK=0
+CUR_LIST=""
+SUBTXT=()
+
+var_idx() {
+    local i=0 n=${#VN[@]}
+    while [ "$i" -lt "$n" ]; do
+        if [ "${VN[i]}" = "$1" ]; then VI=$i; return 0; fi
+        i=$((i + 1))
+    done
+    VI=$n; VN[n]="$1"; V0[n]=""; K0[n]=0; V1[n]=""; K1[n]=0
+}
+
+forget_var() {
+    case "$1" in
+        HOME) HOME_UNK=1 ;;
+        PWD|OLDPWD|CDPATH) CU0=1; CU1=1 ;;
+        *) var_idx "$1"; K0[VI]=0; K1[VI]=0 ;;
+    esac
+}
+
+# View 1 starts each and-or list as a copy of view 0.
+start_list() {
+    local i=0 n=${#VN[@]}
+    while [ "$i" -lt "$n" ]; do V1[i]="${V0[i]}"; K1[i]="${K0[i]}"; i=$((i + 1)); done
+    C1=("${C0[@]}"); CU1=$CU0
+}
+
+# lookup NAME VIEW PWD SQ -> REPLY. PWD is "" when the cwd isn't known.
+# In code from single quotes (SQ=1) only $HOME and $PWD are known.
+lookup() {
+    case "$1" in
+        HOME) [ "$HOME_UNK" = 0 ] && [ -n "${HOME:-}" ] || return 1; REPLY="$HOME"; return 0 ;;
+        PWD) [ -n "$3" ] || return 1; REPLY="$3"; return 0 ;;
+    esac
+    [ "$4" = 0 ] || return 1
+    local i=0 n=${#VN[@]}
+    while [ "$i" -lt "$n" ]; do
+        if [ "${VN[i]}" = "$1" ]; then
+            if [ "$2" = 1 ]; then
+                [ "${K1[i]}" = 1 ] || return 1; REPLY="${V1[i]}"
+            else
+                [ "${K0[i]}" = 1 ] || return 1; REPLY="${V0[i]}"
+            fi
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# subst_vars WORD VIEW PWD SQ -> REPLY. Expands a leading ~ and $NAME /
+# ${NAME} of known variables. Fails (returns 1) on anything else: unknown
+# names, ${...} operators, placeholders $[n], ~user, glob or brace
+# characters in the literal text.
+subst_vars() {
+    local w="$1" out="" lit="" pre name
+    case "$w" in *'$'*|'~'*) [ "$CTX_UNTRUSTED" = 0 ] || return 1 ;; esac
+    case "$w" in
+        '~'|'~/'*) lookup HOME "$2" "$3" "$4" || return 1; out="$REPLY"; w="${w#\~}" ;;
+        '~'*) return 1 ;;
+    esac
+    while :; do
+        case "$w" in *'$'*) ;; *) break ;; esac
+        pre="${w%%\$*}"; w="${w#*\$}"
+        out="$out$pre"; lit="$lit$pre"
+        case "$w" in
+            '{'*)
+                name="${w#\{}"; name="${name%%\}*}"
+                case "$name" in ''|[0-9]*|*[!A-Za-z0-9_]*) return 1 ;; esac
+                case "$w" in "{$name}"*) w="${w#"{$name}"}" ;; *) return 1 ;; esac
+                ;;
+            [A-Za-z_]*) name="${w%%[!A-Za-z0-9_]*}"; w="${w#"$name"}" ;;
+            *) return 1 ;;
+        esac
+        lookup "$name" "$2" "$3" "$4" || return 1
+        out="$out$REPLY"
+    done
+    out="$out$w"; lit="$lit$w"
+    case "$lit" in *'*'*|*'?'*|*'['*|*'{'*) return 1 ;; esac
+    REPLY="$out"
+}
+
+# The single cwd of view 1, or "" if it isn't known for certain.
+pwd1() {
+    REPLY=""
+    [ "$CU1" = 0 ] && [ "${#C1[@]}" -eq 1 ] && REPLY="${C1[0]}"
+    return 0
+}
+
+# NAME=VALUE in a certain top-level statement. $2: both (first in its
+# list: always runs), chain (runs whenever a later && command runs), none.
+do_assign() {
+    local name="${1%%=*}" val="${1#*=}" v="" known=0 p
+    case "$name" in *+) forget_var "${name%+}"; return 0 ;; esac
+    case "$name" in HOME|PWD|OLDPWD|CDPATH) forget_var "$name"; return 0 ;; esac
+    if [ "$2" != none ]; then
+        pwd1; p="$REPLY"
+        if subst_vars "$val" 1 "$p" 0; then
+            v="$REPLY"
+            # Unquoted $NAME later would glob, split or tilde-expand these.
+            case "$v" in *[[:space:]]*|*'*'*|*'?'*|*'['*|*'~'*|*'$'*) ;; *) known=1 ;; esac
+        fi
+    fi
+    var_idx "$name"
+    case "$2" in
+        both) V0[VI]="$v"; K0[VI]=$known; V1[VI]="$v"; K1[VI]=$known ;;
+        chain) V1[VI]="$v"; K1[VI]=$known; K0[VI]=0 ;;
+        *) K0[VI]=0; K1[VI]=0 ;;
+    esac
+}
+
+# cd in a certain top-level statement: only `cd /absolute/literal` is
+# followed. It may fail and leave the shell where it was, so view 0 keeps
+# the old candidates; a later && command knows it succeeded (view 1).
+do_cd() {
+    local t p
+    if [ "${#toks[@]}" -eq 2 ]; then
+        pwd1; p="$REPLY"
+        if subst_vars "${toks[1]}" 1 "$p" 0; then
+            t="$REPLY"
+            case "$t" in
+                /*)
+                    case "$1" in both|chain) C1=("$t"); CU1=0 ;; esac
+                    [ "$CU0" = 1 ] || C0[${#C0[@]}]="$t"
+                    return 0
+                    ;;
+            esac
+        fi
+    fi
+    CU0=1; CU1=1
+}
+
+# Placeholders back to the text the user wrote (for messages).
+unmap() {
+    local s="$1" out="" pre num
+    while :; do
+        case "$s" in *'$['*) ;; *) break ;; esac
+        pre="${s%%\$\[*}"; s="${s#*\$\[}"
+        num="${s%%]*}"
+        case "$num" in
+            ''|*[!0-9]*) out="$out$pre\$["; continue ;;
+        esac
+        s="${s#*]}"
+        if [ "$num" = 0 ]; then out="$out$pre\$"; else out="$out$pre${SUBTXT[num]:-}"; fi
+    done
+    REPLY="$out$s"
+}
+
+UNRESOLVED=0
+UNRESOLVED_KIND=""
+UNRESOLVED_WHAT=""
+set_unresolved() {
+    [ "$UNRESOLVED" = 1 ] && return 0
+    UNRESOLVED=1; UNRESOLVED_KIND="$1"
+    unmap "$2"; UNRESOLVED_WHAT="$REPLY"
+}
+
+# One mount source, already expanded: $1 source, $2 cwd ("" if unknown).
+# 0 sensitive, 1 fine (or a named volume), 2 can't tell.
+src_one() {
+    local path
+    case "$1" in
+        "") return 2 ;;
+        /*) path="$1" ;;
+        .*|*/*) [ -n "$2" ] || return 2; path="$2/$1" ;;
+        *) return 1 ;;
+    esac
+    is_sensitive_abs "$path" && return 0
+    return 1
+}
+
+# check_src RAW KIND: expand RAW against every cwd candidate, then check the
+# source: KIND v = text before the first ':' (-v), m = src=/source= fields
+# (--mount). 0 dangerous, 1 fine, 2 can't tell.
+check_src() {
+    local raw="$1" kind="$2" c exp rest field rc=1 r
+    local -a cands
+    if [ "$CUR_CU" = 1 ]; then cands=(""); else cands=("${CUR_CANDS[@]}"); fi
+    for c in "${cands[@]}"; do
+        subst_vars "$raw" "$CUR_VIEW" "$c" "$CUR_SQ" || return 2
+        exp="$REPLY"
+        if [ "$exp" != "$raw" ]; then
+            case "$(lc "$exp")" in *docker.sock*) return 0 ;; esac
+        fi
+        if [ "$kind" = v ]; then
+            src_one "${exp%%:*}" "$c"; r=$?
+            [ "$r" = 0 ] && return 0
+            [ "$r" = 2 ] && rc=2
+        else
+            rest="$exp"
+            while :; do
+                field="${rest%%,*}"
+                case "$field" in
+                    [Ss][Rr][Cc]=*|[Ss][Oo][Uu][Rr][Cc][Ee]=*)
+                        src_one "${field#*=}" "$c"; r=$?
+                        [ "$r" = 0 ] && return 0
+                        [ "$r" = 2 ] && rc=2
+                        ;;
+                esac
+                [ "$field" = "$rest" ] && break
+                rest="${rest#*,}"
+            done
+        fi
+    done
+    return $rc
+}
+
+# -v / --volume value. Returns 0 when it grants host-level access or mounts
+# the docker socket. Only the text before the first ':' names the host
+# path, so an expansion after it (/x:$TARGET) doesn't matter.
 is_dangerous_volume() {
-    case "$(lc "$1")" in *docker.sock*) return 0 ;; esac
-    is_sensitive_src "${1%%:*}"
+    local raw="$1" part r
+    case "$(lc "$raw")" in *docker.sock*) return 0 ;; esac
+    part="${raw%%:*}"
+    case "$part" in
+        *'$'*) check_src "$raw" v ;;
+        *) check_src "$part" v ;;
+    esac
+    r=$?
+    if [ "$r" = 2 ]; then
+        if [ -n "$part" ]; then set_unresolved mount "$part"; else set_unresolved mount "$raw"; fi
+    fi
+    [ "$r" = 0 ]
 }
 
 # --mount value: type=bind,src=/,dst=/h  or anything mounting docker.sock
 is_dangerous_mount() {
-    local field
+    local r
     case "$(lc "$1")" in *docker.sock*) return 0 ;; esac
-    local IFS=,
-    for field in $1; do
-        case "$(lc "$field")" in
-            src=*|source=*)
-                is_sensitive_src "${field#*=}" && return 0 ;;
-        esac
-    done
+    check_src "$1" m; r=$?
+    if [ "$r" = 2 ]; then
+        # Name the src= field when it is the part that can't be resolved.
+        local f rest="$1" what="$1"
+        while :; do
+            f="${rest%%,*}"
+            case "$f" in
+                [Ss][Rr][Cc]=*'$'*|[Ss][Oo][Uu][Rr][Cc][Ee]=*'$'*) what="${f#*=}"; break ;;
+            esac
+            [ "$f" = "$rest" ] && break
+            rest="${rest#*,}"
+        done
+        set_unresolved mount "$what"
+    fi
+    [ "$r" = 0 ]
+}
+
+# Value of a security-relevant option (--network, --cap-add, ...). $1 is
+# the option name (lowercase), $2 the raw value. A value that can't be
+# resolved asks.
+opt_value_dangerous() {
+    local v="$2"
+    case "$v" in
+        *'$'*)
+            if subst_vars "$v" "$CUR_VIEW" "" "$CUR_SQ"; then v="$REPLY"; else
+                set_unresolved opt "$2"; return 1
+            fi
+            ;;
+    esac
+    case "$1" in
+        --device) case "$v" in /dev/*) return 0 ;; esac; return 1 ;;
+    esac
+    v=$(lc "$v")
+    case "$1" in
+        --cap-add) case "$v" in all|sys_admin|cap_sys_admin) return 0 ;; esac ;;
+        --security-opt) case "$v" in *unconfined*) return 0 ;; esac ;;
+        *) [ "$v" = host ] && return 0 ;;
+    esac
     return 1
+}
+
+# The first positional (image, container or service). If it is an
+# expansion we can't resolve, it might be a flag such as --privileged.
+check_positional() {
+    case "$1" in
+        *'$'*)
+            if subst_vars "$1" "$CUR_VIEW" "" "$CUR_SQ"; then
+                case "$REPLY" in -*|*[[:space:]]*) set_unresolved opt "$1" ;; esac
+            else
+                set_unresolved opt "$1"
+            fi
+            ;;
+    esac
 }
 
 # Long run/create/exec (and compose run) flags that take no value. Any other
@@ -287,13 +816,15 @@ is_bool_long() {
 
 # Short-flag cluster (original case: -P is boolean, -p takes a value).
 # Returns 0 when the cluster's value is the NEXT token (-v, -itv, -e), 1 when
-# it is all booleans (-it, -dP) or the value is attached (-p8080:80, -v/:/h).
+# it is all booleans (-it, -dP) or the value is attached (-p8080:80, -v/:/h),
+# 2 when an expansion sits where a flag letter should be (-$X, -it$X).
 short_takes_next() {
     local s="${1#-}" c
     while [ -n "$s" ]; do
         c="${s:0:1}"; s="${s:1}"
         case "$c" in
             d|i|t|P|q|T) ;;
+            '$') return 2 ;;
             *) [ -z "$s" ] && return 0; return 1 ;;
         esac
     done
@@ -304,27 +835,28 @@ short_takes_next() {
 # starting at index $1 of the global toks/ltoks arrays. Stops at the first
 # positional (image, container or service): everything after it is the
 # container's own command line. Returns 0 if any dangerous flag is present.
+# Options it can't read (an expansion as a flag, or as a mount source) set
+# UNRESOLVED and the scan goes on.
 has_privileged_flags() {
-    local i="$1" n=${#toks[@]} tok ltok next lnext
+    local i="$1" n=${#toks[@]} tok ltok next lnext rest r
     while ((i < n)); do
         tok="${toks[i]}"; ltok="${ltoks[i]}"
         next="${toks[i+1]:-}"; lnext="${ltoks[i+1]:-}"
         case "$tok" in
-            --) return 1 ;;
+            --) check_positional "$next"; return 1 ;;
             -?*) ;;
-            *) return 1 ;;
+            *) check_positional "$tok"; return 1 ;;
+        esac
+        case "$tok" in
+            --*) case "${tok%%=*}" in *'$'*) set_unresolved opt "$tok" ;; esac ;;
         esac
         case "$ltok" in
             --privileged=false|--privileged=0) ;;
             --privileged*) return 0 ;;
-            --cap-add=all|--cap-add=sys_admin) return 0 ;;
-            --cap-add) case "$lnext" in all|sys_admin) return 0 ;; esac ;;
-            --security-opt=*unconfined*) return 0 ;;
-            --security-opt) case "$lnext" in *unconfined*) return 0 ;; esac ;;
-            --net=host|--network=host|--pid=host|--ipc=host|--uts=host|--userns=host) return 0 ;;
-            --net|--network|--pid|--ipc|--uts|--userns) [ "$lnext" = "host" ] && return 0 ;;
-            --device=/dev/*) return 0 ;;
-            --device) case "$next" in /dev/*) return 0 ;; esac ;;
+            --cap-add=*|--security-opt=*|--net=*|--network=*|--pid=*|--ipc=*|--uts=*|--userns=*|--device=*)
+                opt_value_dangerous "${ltok%%=*}" "${tok#*=}" && return 0 ;;
+            --cap-add|--security-opt|--net|--network|--pid|--ipc|--uts|--userns|--device)
+                opt_value_dangerous "$ltok" "$next" && return 0 ;;
             -v=*|--volume=*) is_dangerous_volume "${tok#*=}" && return 0 ;;
             -v|--volume) is_dangerous_volume "$next" && return 0 ;;
             # Short-flag bundle containing v (-v/:/h, -itv /:/h, -itv/:/h):
@@ -332,7 +864,7 @@ has_privileged_flags() {
             # nothing follows, the value is the next token. Long options (--*)
             # never match because the second char must be a letter.
             -v?*|-[a-z]*v*)
-                local rest="${tok#-}"; rest="${rest#*v}"; rest="${rest#=}"
+                rest="${tok#-}"; rest="${rest#*[vV]}"; rest="${rest#=}"
                 if [ -n "$rest" ]; then
                     is_dangerous_volume "$rest" && return 0
                 else
@@ -346,7 +878,10 @@ has_privileged_flags() {
         case "$ltok" in
             --*=*) ;;
             --*) is_bool_long "$ltok" || ((i++)) ;;
-            *) short_takes_next "$tok" && ((i++)) ;;
+            *)
+                short_takes_next "$tok"; r=$?
+                if [ "$r" = 0 ]; then ((i++)); elif [ "$r" = 2 ]; then set_unresolved opt "$tok"; fi
+                ;;
         esac
         ((i++))
     done
@@ -356,9 +891,13 @@ has_privileged_flags() {
 DESTRUCTIVE=0
 PRIVILEGED=0
 DISRUPTIVE=0
-# Set once an earlier segment (or an inline prefix) may have changed the
-# cwd or HOME/PWD that relative and variable mount sources resolve against.
+# Set when something anywhere on the command line could change variables
+# or the cwd in a way that isn't followed in order (loops, functions, eval,
+# source, read, IFS, arithmetic, ...). Then only literal absolute mount
+# sources are trusted.
 CTX_UNTRUSTED=0
+CASESUB=0
+SAW_DOCKER=0
 
 # Classify one docker invocation in the current segment. $1=1 when the binary
 # was docker-compose; $2 is the index of the first token after the binary in
@@ -374,6 +913,7 @@ classify() {
         # Skip docker global options
         while ((i < n)); do
             case "${l[i]}" in
+                *'$'*) break ;;
                 -*=*) ((i++)) ;;
                 -*) if is_global_value_opt "${l[i]}"; then ((i += 2)); else ((i++)); fi ;;
                 *) break ;;
@@ -390,6 +930,7 @@ classify() {
     # Find the subcommand, skipping options of the group / compose
     while ((i < n)); do
         case "${l[i]}" in
+            *'$'*) sub="${l[i]}"; break ;;
             -*=*) ((i++)) ;;
             -*) if [ "$compose" = "1" ] && is_compose_value_opt "${l[i]}"; then ((i += 2)); else ((i++)); fi ;;
             *) sub="${l[i]}"; break ;;
@@ -398,6 +939,7 @@ classify() {
     [ -n "$sub" ] || return 0
 
     case "$sub" in
+        *'$'*) set_unresolved opt "${toks[i]}" ;;
         rm|rmi|remove|kill|prune|down) DESTRUCTIVE=1 ;;
         stop|restart|pause) DISRUPTIVE=1 ;;
         run|create|exec)
@@ -410,58 +952,101 @@ classify() {
     return 0
 }
 
-# Join backslash-newline continuations and drop remaining backslash escapes
-# (so `d\ocker r\m` and multi-line commands parse like the shell sees them),
-# split into simple-command segments, strip quotes. Case is preserved here;
-# names are lowercased where they are compared.
+# Apply one top-level statement to the tracked state, then classify the
+# docker invocations in it.
+handle_segment() {
+    local kind="$1" list="$2" pos="$3" chain="$4" sq="$5" mut="$6" mode view k
+
+    if [ "$kind" = C ]; then
+        if [ "$list" != "$CUR_LIST" ]; then start_list; CUR_LIST="$list"; fi
+        if [ "$pos" = 0 ]; then mode=both
+        elif [ "$chain" = 1 ]; then mode=chain
+        else mode=none; fi
+        case "$mut" in
+            A) for ((k = 0; k < ${#toks[@]}; k++)); do do_assign "${toks[k]}" "$mode"; done ;;
+            E)
+                for ((k = 1; k < ${#toks[@]}; k++)); do
+                    case "${toks[k]}" in
+                        [A-Za-z_]*=*) do_assign "${toks[k]}" "$mode" ;;
+                    esac
+                done
+                ;;
+            X)
+                for ((k = 1; k < ${#toks[@]}; k++)); do
+                    case "${toks[k]}" in -*) ;; *) forget_var "${toks[k]}" ;; esac
+                done
+                ;;
+            C) do_cd "$mode" ;;
+        esac
+        view=0; [ "$chain" = 1 ] && view=1
+    else
+        view=0
+    fi
+
+    CUR_VIEW=$view; CUR_SQ=$sq
+    if [ "$view" = 1 ]; then CUR_CANDS=("${C1[@]}"); CUR_CU=$CU1
+    else CUR_CANDS=("${C0[@]}"); CUR_CU=$CU0; fi
+    [ "$CTX_UNTRUSTED" = 1 ] && CUR_CU=1
+
+    for ((k = 0; k < ${#toks[@]}; k++)); do
+        case "${ltoks[k]}" in
+            docker|*/docker) SAW_DOCKER=1; classify 0 $((k + 1)) ;;
+            docker-compose|*/docker-compose) SAW_DOCKER=1; classify 1 $((k + 1)) ;;
+            # sudo -D DIR / --chdir: the docker after it runs elsewhere
+            -d*|--chdir*) case "${toks[k]}" in -D*|--chdir*) CUR_CU=1 ;; esac ;;
+        esac
+    done
+}
+
+# Heredoc bodies that are data and non-shell interpreter code are dropped
+# first. Case is preserved; names are lowercased where they are compared.
 SHELL_TEXT=$(printf '%s\n' "$COMMAND" | strip_heredocs | strip_interp_code)
 
 # Second fast path: docker was only mentioned in data (heredoc, python -c).
 printf '%s' "$SHELL_TEXT" | tr -d "\\\\\"'" | grep -qi 'docker' || exit 0
 
-SEGMENTS=$(printf '%s\n' "$SHELL_TEXT" \
-    | sed -e ':a' -e 'N' -e '$!ba' -e 's/\\\n//g' \
-    | tr -d '\\' \
-    | tr -d "\"'" \
-    | sed -e 's/\$(/$\n/g' -e 's/`/$\n/g' -e 's/[;&|()]/\n/g')
-# Lowercased once (one process) instead of per token; same line/token layout.
-SEGMENTS_LC=$(printf '%s\n' "$SEGMENTS" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+TAB=$(printf '\t')
+if ! TOKOUT=$(printf '%s\n' "$SHELL_TEXT" | tokenize_shell); then
+    emit_ask "Couldn't parse this command to check its docker options. Allow?"
+    exit 0
+fi
 
-# Pass 1: taint. If anything anywhere on the command line could change cwd or
-# HOME/PWD, relative and variable mount sources are untrusted. This is
-# position-independent on purpose: inside a loop or function, a `cd` written
-# after the docker call still runs before it on the next iteration. Tokens
-# after a docker binary are its arguments (-e A=1), so scanning a segment
-# stops there; an inline prefix like `HOME=/ docker ...` still counts.
-while IFS= read -r seg; do
-    [ -z "${seg// }" ] && continue
-    read -ra toks <<< "$seg"
-    for ((k = 0; k < ${#toks[@]}; k++)); do
-        case "${toks[k]}" in
-            docker|*/docker|docker-compose|*/docker-compose) break ;;
-            cd|pushd|popd|export|set|unset|source|.|eval|env|declare|typeset|readonly|local|let|printf|read|mapfile|readarray|getopts|builtin|command|for|while|until|select|coproc|case|trap|alias|function|shopt|exec|*/env|*/cd|[a-z_]*=*) CTX_UNTRUSTED=1 ;;
-        esac
-    done
-done <<< "$SEGMENTS_LC"
+while IFS= read -r line <&3; do
+    case "$line" in
+        "S$TAB"*)
+            IFS="$TAB" read -r _ s_kind s_list s_pos s_chain s_sq s_mut <<< "$line"
+            IFS= read -r tline <&3; IFS= read -r lline <&3
+            IFS="$TAB" read -ra toks <<< "$tline"
+            IFS="$TAB" read -ra ltoks <<< "$lline"
+            [ "${#toks[@]}" -gt 0 ] || continue
+            handle_segment "$s_kind" "$s_list" "$s_pos" "$s_chain" "$s_sq" "$s_mut"
+            ;;
+        "U$TAB"*) forget_var "${line#U$TAB}" ;;
+        W) CU0=1; CU1=1 ;;
+        "P$TAB"*)
+            rest="${line#P$TAB}"
+            SUBTXT[${rest%%$TAB*}]="${rest#*$TAB}"
+            ;;
+        "G$TAB"*) IFS="$TAB" read -r _ CTX_UNTRUSTED CASESUB <<< "$line" ;;
+    esac
+done 3<<< "$TOKOUT"
 
-# Pass 2: classify every docker invocation. toks keeps the original case,
-# ltoks the lowercased copy of the same segment.
-while IFS= read -r seg && IFS= read -r lseg <&3; do
-    [ -z "${seg// }" ] && continue
-    read -ra toks <<< "$seg"
-    read -ra ltoks <<< "$lseg"
-    for ((k = 0; k < ${#toks[@]}; k++)); do
-        case "${ltoks[k]}" in
-            docker|*/docker) classify 0 $((k + 1)) ;;
-            docker-compose|*/docker-compose) classify 1 $((k + 1)) ;;
-        esac
-    done
-done <<< "$SEGMENTS" 3<<< "$SEGMENTS_LC"
+# A `case` inside $(...) can end the substitution early for this parser,
+# which could hide options; ask instead of guessing.
+if [ "$CASESUB" = 1 ] && [ "$SAW_DOCKER" = 1 ]; then
+    set_unresolved parse ""
+fi
 
 if [ "$DESTRUCTIVE" = "1" ]; then
     emit_ask "Destructive Docker command detected (prune/rm/rmi/kill/compose down). These commands can cause data loss. Allow?"
 elif [ "$PRIVILEGED" = "1" ]; then
     emit_ask "Privileged container or dangerous flag detected (--privileged, --cap-add=ALL, --pid=host, --net=host, root volume mount, etc.). This grants elevated access to the host system."
+elif [ "$UNRESOLVED" = "1" ]; then
+    case "$UNRESOLVED_KIND" in
+        mount) emit_ask "Can't tell which host path \`$UNRESOLVED_WHAT\` mounts. Use a literal absolute path to avoid this prompt." ;;
+        opt) emit_ask "Can't tell what \`$UNRESOLVED_WHAT\` expands to in this docker command; it could be a dangerous flag. Write it literally to avoid this prompt." ;;
+        *) emit_ask "Can't parse a \`case\` inside \$(...) in this docker command, so its options can't be checked. Allow?" ;;
+    esac
 elif [ "$DISRUPTIVE" = "1" ]; then
     emit_ask "Docker stop/restart/pause command detected. This will disrupt running containers and may cause service interruption."
 fi

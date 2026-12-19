@@ -897,7 +897,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: prompts on command substitution source" {
@@ -908,7 +908,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: prompts on --mount src from command substitution" {
@@ -919,7 +919,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: allows $PWD source" {
@@ -962,7 +962,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: prompts on ~user expansion" {
@@ -973,7 +973,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: prompts on substitution in the middle of a path" {
@@ -984,7 +984,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: prompts on backtick in the middle of a path" {
@@ -995,7 +995,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: prompts on relative source after cd" {
@@ -1017,7 +1017,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: prompts on $HOME after export" {
@@ -1028,7 +1028,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: prompts on glob in source" {
@@ -1039,7 +1039,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: prompts on brace expansion in source" {
@@ -1050,7 +1050,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
 
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
-  assert_output_contains "Privileged"
+  assert_output_contains "Can't tell which host path"
 }
 
 @test "docker-safety-hook: allows relative source after unrelated command" {
