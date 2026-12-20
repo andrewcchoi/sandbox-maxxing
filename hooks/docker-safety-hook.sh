@@ -9,10 +9,18 @@
 #      quoted code passed to a non-shell interpreter (`python -c "..."`,
 #      `node -e '...'`). Writing a file or test fixture that merely mentions
 #      `docker rm` therefore never prompts.
-#   1. The command is split into simple-command segments on ; & | ( ) ` and
-#      newlines, so `docker logs x | tail; rm -f out` never ties the trailing
-#      `rm` to docker.
-#   2. Quotes are stripped, so `sh -c "docker rm x"` is still inspected.
+#   1. One awk pass (tokenize_shell) splits the command into simple
+#      commands on ; & | ( ) && || and newlines, so `docker logs x | tail;
+#      rm -f out` never ties the trailing `rm` to docker. Quoted strings
+#      stay one argument, and their text is also checked as code of its
+#      own, so `sh -c "docker rm x"` is still inspected. A $(...), backtick
+#      span, <(...) or ${...} with an operator becomes an opaque placeholder
+#      inside its argument, so `docker run --user $(id -u) -v /:/h img` is
+#      read as one command; the substitution's contents are checked as
+#      commands of their own. Redirections and comments are dropped.
+#   2. Literal values are followed in order (#398): NAME=value, export
+#      NAME=value and cd /absolute/path in top-level statements. A source
+#      that can't be resolved for certain asks, with its own message.
 #   3. In each segment, every `docker` / `docker-compose` token starts a parse:
 #      global options (with their values) are skipped, management groups
 #      (container, image, compose, ...) are stepped over, and only the

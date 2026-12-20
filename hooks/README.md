@@ -16,6 +16,11 @@ Prompts for confirmation on potentially destructive Docker commands.
 - **Prompted:** `docker prune`, `docker rm`, `docker rmi`, `docker kill`, `docker compose down` (destructive operations that can cause data loss)
 - **Prompted:** `docker stop`, `docker restart`, `docker pause` (disruptive operations that can cause service interruption)
 - **Prompted:** `docker --privileged`, `--cap-add=ALL`, `--pid=host`, `--net=host`, root volume mounts (security risks requiring elevated access)
+- **Prompted:** mount sources it can't resolve, with their own message: ``Can't tell which host path `$S/a.py` mounts. Use a literal absolute path to avoid this prompt.``
+
+**How mount sources are resolved:** relative paths, `~`, `$HOME` and `$PWD` resolve against the command's working directory. Earlier literal statements in the same command are followed: `NAME=value`, `export NAME=value` and `cd /absolute/path`, so `cd /home/user/project; docker run -v ./src:/src img` and `S=/tmp/scratch; docker run -v $S/a.py:/a.py img` don't prompt. When a value can't be known for certain, the hook asks: `$(...)`, `read`, loops, functions, conditionals, `eval`/`source`, relative `cd`, and the like. A `cd` that might fail counts both the old and the new directory. To avoid the prompt, write a literal absolute path in `-v` / `--mount`.
+
+**Substitutions:** a `$(...)` or backtick span in a `docker run` line no longer hides the options after it. Its contents are checked as a command of their own, and an expansion used as a whole option or as the image name (`docker run $(echo --privileged) img`) asks.
 
 **Timeout:** 5 seconds
 
