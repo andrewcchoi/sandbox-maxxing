@@ -95,12 +95,16 @@ strip_heredocs() {
             i += 1 + RLENGTH
         }
     }
-    BEGIN { nq = 0; qi = 1 }
+    # Kept body lines are wrapped in marker lines (\034H1 = runs in a
+    # child shell, \034H0 = data with substitutions, \034HE = end) so the
+    # tokenizer reads them as nested code, not statements of this shell.
+    BEGIN { nq = 0; qi = 1; inb = 0 }
     {
         if (qi <= nq) {
+            if (!inb) { print "\034H" (keep[qi] ? 1 : 0); inb = 1 }
             t = $0; if (dash[qi]) sub(/^\t+/, "", t)
             if (t == delim[qi]) {
-                print; qi++
+                print "\034HE"; inb = 0; qi++
                 if (qi > nq) { nq = 0; qi = 1 }
             } else if (keep[qi] || (!quo[qi] && ($0 ~ /\$\(/ || index($0, "`")))) {
                 print
@@ -108,7 +112,8 @@ strip_heredocs() {
             next
         }
         print; scan($0)
-    }'
+    }
+    END { if (inb) print "\034HE" }'
 }
 
 # Replace the quoted code argument of a non-shell interpreter
@@ -211,6 +216,7 @@ tokenize_shell() {
     function addc(c) { TOK = TOK c; HAVE = 1 }
     function flushtok() {
         if (!HAVE) return
+        if (DROP) { DROP = 0; TOK = ""; HAVE = 0; return }   # redirection target
         if (TOK == "") TOK = "\"\""
         gsub(/[\t\n]/, " ", TOK)
         SEG = (NT ? SEG "\t" : "") TOK; NT++
@@ -236,6 +242,7 @@ tokenize_shell() {
                 else if (c == "$" && substr(s, i + 1, 1) == "(") i = match_paren(s, i + 2, n)
                 i++; continue
             }
+            if (c == "\034") { i = skip_hd(s, i, n) + 1; continue }
             if (c == "\\") { i += 2; ws = 0; continue }
             if (c == "\047" || c == "\"") { q = c; i++; ws = 0; continue }
             if (c == "`") { i = match_bq(s, i + 1, n) + 1; ws = 0; continue }
@@ -247,10 +254,18 @@ tokenize_shell() {
         }
         return n + 1
     }
+    # s[i] is "\034" (heredoc body marker, see strip_heredocs). Returns the
+    # index of the last char of the matching end marker.
+    function skip_hd(s, i, n,   j) {
+        if (substr(s, i + 1, 2) == "HE") return i + 2
+        j = index(substr(s, i + 1), "\034HE")
+        return j ? i + j + 2 : n
+    }
     function match_bq(s, i, n,   c) {
         while (i <= n) {
             c = substr(s, i, 1)
             if (c == "\\") { i += 2; continue }
+            if (c == "\034") { i = skip_hd(s, i, n) + 1; continue }
             if (c == "`") return i
             i++
         }
@@ -263,6 +278,7 @@ tokenize_shell() {
             c = substr(s, i, 1)
             if (q == "\047") { if (c == "\047") q = ""; i++; continue }
             if (c == "\\") { i += 2; continue }
+            if (c == "\034") { i = skip_hd(s, i, n) + 1; continue }
             if (q == "\"" && c == "\"") { q = ""; i++; continue }
             if (q == "" && (c == "\047" || c == "\"")) { q = c; i++; continue }
             if (c == "`") { i = match_bq(s, i + 1, n) + 1; continue }
@@ -298,7 +314,9 @@ tokenize_shell() {
             j = match_brace(s, i + 2, n)
             inner = substr(s, i + 2, j - i - 2)
             if (inner ~ /^[A-Za-z_][A-Za-z0-9_]*$/) { RT = "${" inner "}"; return j }
-            if (index(inner, "=")) TAINT = 1
+            # = assigns; [..] subscripts and :offset are arithmetic, which
+            # can assign through a variable whose value is S=0.
+            if (index(inner, "=") || index(inner, "[") || inner ~ /^[^:]*:[^-=?+]/) TAINT = 1
             t = newsub("${" inner "}")
             if (inner ~ /[$`]/) nest(inner, sq, 0)
             RT = t; return j
@@ -335,22 +353,28 @@ tokenize_shell() {
         nest(qb, sq, 1)
         return i
     }
-    function emit(kind,   k, d, j, cw, w, base, mut, name, lseg) {
+    function emit(kind,   k, d, j, cw, w, base, mut, name, lseg, dyn) {
         NT = split(SEG, TK, "\t")
         d = 0; lseg = ""
         for (k = 1; k <= NT; k++) {
             LT[k] = tolower(TK[k]); lseg = (k > 1 ? lseg "\t" : "") LT[k]
             if (!d) {
                 base = LT[k]; sub(/^.*\//, "", base)
-                if (base == "docker" || base == "docker-compose") d = k
+                if (base ~ /^docker(-compose)?(\.exe)?$/) d = k
             }
         }
         if (!d) d = NT + 1
         j = 1; while (j < d && isassign(TK[j])) j++
         cw = j; while (cw < d && (LT[cw] == "!" || LT[cw] == "time" || LT[cw] == "-p")) cw++
-        mut = "-"
+        mut = "-"; dyn = 0
+        # An expansion followed by a docker subcommand may itself be docker.
+        for (k = 1; k < d && k < NT; k++)
+            if (index(TK[k], "$") && LT[k + 1] ~ /^(run|create|exec|rm|rmi|remove|kill|prune|stop|restart|pause|down|compose|container|image|system|volume|network|builder|buildx|context|plugin|swarm|node|service|stack|secret|config|manifest|trust|checkpoint|-.*)$/) dyn = 1
         if (cw < d) {
             w = LT[cw]
+            # A command name that is an expansion (no literal /) could be
+            # eval, cd, source, or a function.
+            if (index(w, "$") && !index(w, "/")) TAINT = 1
             if (w ~ /^(eval|source|\.|read|mapfile|readarray|getopts|let|declare|typeset|local|readonly|set|shopt|trap|alias|builtin|command|exec|env|pushd|popd|dirs|coproc|function|for|while|until|select|if|case|\{|\[\[|wait|enable|fc)$/ || w ~ /\/env$/) TAINT = 1
             if (w == "printf" && cw < NT && TK[cw + 1] ~ /^-/) TAINT = 1
             if (w == "export" || w == "unset") {
@@ -377,11 +401,11 @@ tokenize_shell() {
                 OUT = OUT "W\n"
             }
         }
-        if (d <= NT || mut != "-")
+        if (d <= NT || mut != "-" || dyn)
             OUT = OUT "S\t" kind "\t" LIST "\t" POS "\t" CHAIN "\t" SQ "\t" mut "\n" SEG "\n" lseg "\n"
     }
     function endseg(term,   kind) {
-        flushtok()
+        flushtok(); DROP = 0
         if (NT > 0) {
             kind = (NESTED || DEPTH > 0 || PIPEIN || term == "|" || term == "&") ? "N" : "C"
             emit(kind); PEND = 0
@@ -426,6 +450,26 @@ tokenize_shell() {
                 t = inner; gsub(/\$/, "$[0]", t); addc(t)
                 i = j; continue
             }
+            if (c == "\034") {
+                # Heredoc body: nested code (H1: fed to a shell) or data
+                # whose substitutions this shell runs (H0).
+                t = substr(s, i + 1, 2); j = skip_hd(s, i, n)
+                if (t == "H0" || t == "H1") {
+                    inner = (substr(s, j - 2, 3) == "\034HE") ? substr(s, i + 4, j - i - 6) : substr(s, i + 4)
+                    nest(inner, (t == "H1") ? 1 : sq, 0)
+                }
+                i = j; continue
+            }
+            if (c == "$" && substr(s, i + 1, 1) == "\"") continue    # $"..." is "..."
+            if (c == "$" && substr(s, i + 1, 1) == "\047") {
+                # $'...': escapes make the value opaque.
+                for (j = i + 2; j <= n && substr(s, j, 1) != "\047"; j++) if (substr(s, j, 1) == "\\") j++
+                inner = substr(s, i + 2, j - i - 2)
+                nest(inner, 1, 0)
+                t = inner; gsub(/\$/, "$[0]", t)
+                addc(index(t, "\\") ? "$[0]" t : t)
+                i = j; continue
+            }
             if (c == "\"") { i = dquote(s, i + 1, n, sq); continue }
             if (c == "`") { i = bquote(s, i, n, sq); addc(RT); continue }
             if (c == "$") { i = dollar(s, i, n, sq, ph); addc(RT); continue }
@@ -436,6 +480,16 @@ tokenize_shell() {
                 nest(inner, sq, 0)
                 addc(t); i = j; continue
             }
+            if (c == "<" || c == ">" || (c == "&" && substr(s, i + 1, 1) == ">")) {
+                # Redirection: not an argument. Drop a leading fd number,
+                # the operator, and its target word.
+                if (HAVE && TOK ~ /^[0-9]+$/) { TOK = ""; HAVE = 0 } else flushtok()
+                while (i < n && substr(s, i + 1, 1) ~ /[<>&|]/) i++
+                c2 = substr(s, i + 1, 1)
+                if (c2 == "-" && substr(s, i, 1) == "&") { i++; continue }   # >&- has no target
+                if (c2 == "-" && substr(s, i, 1) == "<") i++                 # <<-
+                DROP = 1; continue
+            }
             if (c == "#" && !HAVE) {
                 while (i < n && substr(s, i + 1, 1) != "\n") i++
                 continue
@@ -445,13 +499,11 @@ tokenize_shell() {
             if (c == "&") {
                 c2 = substr(s, i + 1, 1)
                 if (c2 == "&") { endseg("&&"); i++; continue }
-                if (c2 == ">" || TOK ~ /[<>]$/) { addc(c); continue }
                 endseg("&"); continue
             }
             if (c == "|") {
                 c2 = substr(s, i + 1, 1)
                 if (c2 == "|") { endseg("||"); i++; continue }
-                if (TOK ~ />$/) { addc(c); continue }
                 if (c2 == "&") i++
                 endseg("|"); continue
             }
@@ -469,7 +521,7 @@ tokenize_shell() {
     }
     { buf = buf $0 "\n" }
     END {
-        TAINT = 0; CASESUB = 0; NSUB = 0; LISTID = 0; OUT = ""; MAPS = ""
+        TAINT = 0; CASESUB = 0; NSUB = 0; LISTID = 0; OUT = ""; MAPS = ""; DROP = 0
         tokenize(buf, 0, 0, 0)
         printf "G\t%d\t%d\n%s%s", TAINT, CASESUB, MAPS, OUT
     }'
@@ -636,6 +688,7 @@ do_assign() {
 # the old candidates; a later && command knows it succeeded (view 1).
 do_cd() {
     local t p
+    # (Redirections such as 2>/dev/null were already dropped by the tokenizer.)
     if [ "${#toks[@]}" -eq 2 ]; then
         pwd1; p="$REPLY"
         if subst_vars "${toks[1]}" 1 "$p" 0; then
@@ -790,9 +843,17 @@ opt_value_dangerous() {
     return 1
 }
 
+# Unquoted brace expansion turns one word into several (--{privileged,rm}).
+# Quotes are gone by now, so any {a,b} or {1..3} counts.
+has_braces() {
+    case "$1" in *'{'*','*'}'*|*'{'*'..'*'}'*) return 0 ;; esac
+    return 1
+}
+
 # The first positional (image, container or service). If it is an
 # expansion we can't resolve, it might be a flag such as --privileged.
 check_positional() {
+    has_braces "$1" && { set_unresolved opt "$1"; return 0; }
     case "$1" in
         *'$'*)
             if subst_vars "$1" "$CUR_VIEW" "" "$CUR_SQ"; then
@@ -809,7 +870,7 @@ check_positional() {
 # flag can only make the scan go further (toward a prompt), never stop early.
 is_bool_long() {
     case "$1" in
-        --rm|--init|--privileged|--read-only|--interactive|--tty|--detach|--publish-all|--sig-proxy|--no-healthcheck|--oom-kill-disable|--disable-content-trust|--quiet|--help|--no-deps|--service-ports|--use-aliases|--build|--remove-orphans|--quiet-pull|--quiet-build|--no-tty) return 0 ;;
+        --rm|--init|--privileged|--use-api-socket|--read-only|--interactive|--tty|--detach|--publish-all|--sig-proxy|--no-healthcheck|--oom-kill-disable|--disable-content-trust|--quiet|--help|--no-deps|--service-ports|--use-aliases|--build|--remove-orphans|--quiet-pull|--quiet-build|--no-tty) return 0 ;;
     esac
     return 1
 }
@@ -850,9 +911,12 @@ has_privileged_flags() {
         case "$tok" in
             --*) case "${tok%%=*}" in *'$'*) set_unresolved opt "$tok" ;; esac ;;
         esac
+        has_braces "$tok" && set_unresolved opt "$tok"
         case "$ltok" in
-            --privileged=false|--privileged=0) ;;
+            --privileged=false|--privileged=0|--use-api-socket=false|--use-api-socket=0) ;;
             --privileged*) return 0 ;;
+            # Mounts the docker API socket into the container.
+            --use-api-socket*) return 0 ;;
             --cap-add=*|--security-opt=*|--net=*|--network=*|--pid=*|--ipc=*|--uts=*|--userns=*|--device=*)
                 opt_value_dangerous "${ltok%%=*}" "${tok#*=}" && return 0 ;;
             --cap-add|--security-opt|--net|--network|--pid|--ipc|--uts|--userns|--device)
@@ -874,13 +938,19 @@ has_privileged_flags() {
             --mount=*) is_dangerous_mount "${tok#*=}" && return 0 ;;
             --mount) is_dangerous_mount "$next" && return 0 ;;
         esac
-        # Step over this flag's value, if it takes the next token.
+        # Step over this flag's value, if it takes the next token. A value
+        # with brace expansion becomes several words: -e {A=1,--privileged}.
         case "$ltok" in
             --*=*) ;;
-            --*) is_bool_long "$ltok" || ((i++)) ;;
+            --*) is_bool_long "$ltok" || { has_braces "$next" && set_unresolved opt "$next"; ((i++)); } ;;
             *)
                 short_takes_next "$tok"; r=$?
-                if [ "$r" = 0 ]; then ((i++)); elif [ "$r" = 2 ]; then set_unresolved opt "$tok"; fi
+                if [ "$r" = 0 ]; then
+                    has_braces "$next" && set_unresolved opt "$next"
+                    ((i++))
+                elif [ "$r" = 2 ]; then
+                    set_unresolved opt "$tok"
+                fi
                 ;;
         esac
         ((i++))
@@ -913,7 +983,7 @@ classify() {
         # Skip docker global options
         while ((i < n)); do
             case "${l[i]}" in
-                *'$'*) break ;;
+                *'$'*|*'{'*','*'}'*|*'{'*'..'*'}'*) break ;;
                 -*=*) ((i++)) ;;
                 -*) if is_global_value_opt "${l[i]}"; then ((i += 2)); else ((i++)); fi ;;
                 *) break ;;
@@ -930,7 +1000,7 @@ classify() {
     # Find the subcommand, skipping options of the group / compose
     while ((i < n)); do
         case "${l[i]}" in
-            *'$'*) sub="${l[i]}"; break ;;
+            *'$'*|*'{'*','*'}'*|*'{'*'..'*'}'*) sub='$'; break ;;
             -*=*) ((i++)) ;;
             -*) if [ "$compose" = "1" ] && is_compose_value_opt "${l[i]}"; then ((i += 2)); else ((i++)); fi ;;
             *) sub="${l[i]}"; break ;;
@@ -939,7 +1009,7 @@ classify() {
     [ -n "$sub" ] || return 0
 
     case "$sub" in
-        *'$'*) set_unresolved opt "${toks[i]}" ;;
+        '$') set_unresolved opt "${toks[i]}" ;;
         rm|rmi|remove|kill|prune|down) DESTRUCTIVE=1 ;;
         stop|restart|pause) DISRUPTIVE=1 ;;
         run|create|exec)
@@ -950,6 +1020,26 @@ classify() {
             ;;
     esac
     return 0
+}
+
+# toks[$1] is an expansion followed by something like a docker subcommand
+# ($X run ..., sudo $D rm ...). If it resolves to docker, classify it; if it
+# can't be resolved and the rest would prompt as a docker command, ask.
+dyn_classify() {
+    local w="${toks[$1]}" b d=$DESTRUCTIVE p=$PRIVILEGED s=$DISRUPTIVE
+    case "$w" in */*) return 0 ;; esac
+    if subst_vars "$w" "$CUR_VIEW" "" "$CUR_SQ"; then
+        b=$(lc "${REPLY##*/}")
+        case "$b" in
+            docker|docker.exe) classify 0 $(($1 + 1)) ;;
+            docker-compose|docker-compose.exe) classify 1 $(($1 + 1)) ;;
+        esac
+        return 0
+    fi
+    DESTRUCTIVE=0; PRIVILEGED=0; DISRUPTIVE=0
+    classify 0 $(($1 + 1))
+    [ "$DESTRUCTIVE$PRIVILEGED$DISRUPTIVE" = 000 ] || set_unresolved cmd "$w"
+    DESTRUCTIVE=$d; PRIVILEGED=$p; DISRUPTIVE=$s
 }
 
 # Apply one top-level statement to the tracked state, then classify the
@@ -988,10 +1078,12 @@ handle_segment() {
     else CUR_CANDS=("${C0[@]}"); CUR_CU=$CU0; fi
     [ "$CTX_UNTRUSTED" = 1 ] && CUR_CU=1
 
+    local seen=0
     for ((k = 0; k < ${#toks[@]}; k++)); do
         case "${ltoks[k]}" in
-            docker|*/docker) SAW_DOCKER=1; classify 0 $((k + 1)) ;;
-            docker-compose|*/docker-compose) SAW_DOCKER=1; classify 1 $((k + 1)) ;;
+            docker|*/docker|docker.exe|*/docker.exe) SAW_DOCKER=1; seen=1; classify 0 $((k + 1)) ;;
+            docker-compose|*/docker-compose|docker-compose.exe|*/docker-compose.exe) SAW_DOCKER=1; seen=1; classify 1 $((k + 1)) ;;
+            *'$'*) [ "$seen" = 1 ] || dyn_classify "$k" ;;
             # sudo -D DIR / --chdir: the docker after it runs elsewhere
             -d*|--chdir*) case "${toks[k]}" in -D*|--chdir*) CUR_CU=1 ;; esac ;;
         esac
@@ -1044,6 +1136,7 @@ elif [ "$PRIVILEGED" = "1" ]; then
 elif [ "$UNRESOLVED" = "1" ]; then
     case "$UNRESOLVED_KIND" in
         mount) emit_ask "Can't tell which host path \`$UNRESOLVED_WHAT\` mounts. Use a literal absolute path to avoid this prompt." ;;
+        cmd) emit_ask "Can't tell whether \`$UNRESOLVED_WHAT\` runs docker; as a docker command this would need a prompt. Write the command name literally to avoid this prompt." ;;
         opt) emit_ask "Can't tell what \`$UNRESOLVED_WHAT\` expands to in this docker command; it could be a dangerous flag. Write it literally to avoid this prompt." ;;
         *) emit_ask "Can't parse a \`case\` inside \$(...) in this docker command, so its options can't be checked. Allow?" ;;
     esac
