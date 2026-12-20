@@ -311,7 +311,7 @@ tokenize_shell() {
             if (substr(s, i + 2, 1) == "(") TAINT = 1
             j = match_paren(s, i + 2, n)
             inner = substr(s, i + 2, j - i - 2)
-            if (inner ~ /(^|[^A-Za-z0-9_])case([^A-Za-z0-9_]|$)/) CASESUB = 1
+            if ((" " inner " ") ~ /[^A-Za-z0-9_]case[^A-Za-z0-9_]/) CASESUB = 1
             t = newsub("$(" inner ")")
             nest(inner, sq, 0, FOREIGN)
             RT = t; return j
@@ -397,7 +397,7 @@ tokenize_shell() {
         } else if (kind == "C" && j == NT + 1) mut = "A"
         for (k = 1; k < d; k++) {
             if (TK[k] ~ /^IFS\+?=/) TAINT = 1
-            if (TK[k] ~ /^[A-Za-z_][A-Za-z0-9_]*\[/ && TK[k] ~ /\]\+?=/) TAINT = 1
+            if (TK[k] ~ /^[A-Za-z_][A-Za-z0-9_]*\[/ && TK[k] ~ /[]][+]?=/) TAINT = 1
             if (mut == "A" || ((mut == "E" || mut == "X") && k > cw)) continue
             if (isassign(TK[k])) {
                 name = TK[k]; sub(/\+?=.*/, "", name); OUT = OUT "U\t" name "\n"
@@ -429,11 +429,11 @@ tokenize_shell() {
     # a subshell or child shell, so it cannot change this shell).
     # Is the current segment handing its quoted code to something that runs
     # it on another host, as another user or in a container?
-    function foreign(   m, k, A, w, su) {
-        m = split(SEG, A, "\t"); if (HAVE) A[++m] = TOK
+    function foreign(   m, k, w, su) {
+        m = split(SEG, FA, "\t"); if (HAVE) FA[++m] = TOK
         su = 0
         for (k = 1; k <= m; k++) {
-            w = tolower(A[k]); sub(/^.*\//, "", w)
+            w = tolower(FA[k]); sub(/^.*\//, "", w)
             if (w ~ /^(ssh|su|runuser|machinectl|pkexec|kubectl|docker|docker\.exe|podman|nerdctl|chroot|nsenter|unshare)$/) return 1
             if (w == "sudo" || w == "doas") su = 1
             else if (su && (w ~ /^-[a-z]*[id]/ || w ~ /^--(login|chdir)/)) return 1
@@ -667,9 +667,10 @@ subst_vars() {
             '{'*)
                 name="${w#\{}"; name="${name%%\}*}"
                 case "$name" in ''|[0-9]*|*[!A-Za-z0-9_]*) return 1 ;; esac
-                case "$w" in "{$name}"*) w="${w#"{$name}"}" ;; *) return 1 ;; esac
+                # $name is [A-Za-z0-9_] only, so it is safe in a pattern.
+                case "$w" in "{$name}"*) w="${w#\{$name\}}" ;; *) return 1 ;; esac
                 ;;
-            [A-Za-z_]*) name="${w%%[!A-Za-z0-9_]*}"; w="${w#"$name"}" ;;
+            [A-Za-z_]*) name="${w%%[!A-Za-z0-9_]*}"; w="${w#$name}" ;;
             *) return 1 ;;
         esac
         lookup "$name" "$2" "$3" "$4" || return 1
