@@ -1554,9 +1554,9 @@ expect_decision() {
   expect_decision 'docker run $(echo --privileged) img' ask "Can't tell what \`\$(echo --privileged)\` expands to"
 }
 
-@test "docker-safety-hook: variable in the image slot asks" {
+@test "docker-safety-hook: variable in the image slot passes" {
   require_command jq
-  expect_decision 'docker run --rm "$IMAGE" true' ask "Can't tell what"
+  expect_decision 'docker run --rm "$IMAGE" true' pass
 }
 
 @test "docker-safety-hook: known literal variable in the image slot passes" {
@@ -1966,4 +1966,210 @@ expect_decision() {
 @test "docker-safety-hook: 398 allows: \$(date) in nested quotes of sh -c" {
   require_command jq
   expect_decision 'sh -c "echo \\"$(date)\\" && docker run -v ./x:/x img"' pass
+}
+
+# --- #398 follow-up: expansions in name slots ---
+# An expansion that can't be resolved where the image, container, service,
+# subcommand or command name goes is not a prompt by itself. It asks only on
+# evidence: a dangerous option or unresolvable mount after it, a known
+# dangerous value, or substitution text that names a dangerous flag.
+
+@test "docker-safety-hook: 398 follow-up: loop variable as container passes" {
+  require_command jq
+  expect_decision 'for c in app-1 db-1; do echo "== $c"; docker exec $c ls /data; done' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: loop variable with exec -i passes" {
+  require_command jq
+  expect_decision 'for c in app-1 db-1; do docker exec -i $c psql -U app -d app -c "select 1"; done' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: container from \$(docker ps) passes" {
+  require_command jq
+  expect_decision "c=\$(docker ps -q | head -1); docker exec \$c sh -c 'ps -eo pid'" pass
+}
+
+@test "docker-safety-hook: 398 follow-up: function argument as container passes" {
+  require_command jq
+  expect_decision 'q() { docker exec -i $1 sh -c "psql -U app"; }; q db-1' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: partial expansion as container passes" {
+  require_command jq
+  expect_decision "docker exec app-\$id sh -c 'ls'" pass
+}
+
+@test "docker-safety-hook: 398 follow-up: substitution as container passes" {
+  require_command jq
+  expect_decision 'docker exec $(docker compose ps -q app) sh' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: flags variable set in if, then container passes" {
+  require_command jq
+  expect_decision 'if [ -t 0 ]; then t=-it; else t=-i; fi; docker exec $t db-1 psql' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: quoted image variable passes" {
+  require_command jq
+  expect_decision 'docker run --rm "$IMAGE"' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: image variable with a command passes" {
+  require_command jq
+  expect_decision 'docker run --rm $IMAGE python x.py' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: echo \"docker exit=\$?\" passes" {
+  require_command jq
+  expect_decision 'docker ps -a | head; echo "docker exit=$?"' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: compose command in a variable passes" {
+  require_command jq
+  expect_decision 'C="docker compose -p demo -f a.yml"; $C --profile app up -d --wait' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: psql command in a variable with quoted SQL passes" {
+  require_command jq
+  expect_decision "P=\"docker exec db-1 psql -U app\"; T=\$(\$P -tAc \"select 1\"); \$P -tAc \"select string_agg(column_name,',') from t where x='\$T'\"" pass
+}
+
+@test "docker-safety-hook: 398 follow-up: psql command in a variable in a loop passes" {
+  require_command jq
+  expect_decision 'P="docker exec db-1 psql -U app"; for d in a b; do $P -qc "drop database demo_$d"; done' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: other tool in a variable with --docker passes" {
+  require_command jq
+  expect_decision 'A=/opt/tool/runner; $A run --docker --hours 1' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: grep -v inside a container substitution passes" {
+  require_command jq
+  expect_decision 'docker exec $(docker ps -q | grep -v x) sh' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: unknown subcommand with plain words passes" {
+  require_command jq
+  expect_decision 'docker $X c1' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: accepted limit: unknown flags variable as image passes" {
+  require_command jq
+  expect_decision 'docker run $FLAGS img' pass
+}
+
+@test "docker-safety-hook: 398 follow-up: unknown image then root mount asks" {
+  require_command jq
+  expect_decision 'docker run $IMG -v /:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 follow-up: unknown substitution then --privileged asks" {
+  require_command jq
+  expect_decision 'docker run --rm $(echo x) --privileged img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 follow-up: unknown image then unresolved mount asks" {
+  require_command jq
+  expect_decision 'docker run $IMG -v $X:/x img' ask "Can't tell which host path \`\$X\` mounts"
+}
+
+@test "docker-safety-hook: 398 follow-up: --privileged before unknown container asks" {
+  require_command jq
+  expect_decision 'docker exec --privileged $c sh' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 follow-up: unresolved mount before image variable asks" {
+  require_command jq
+  expect_decision 'docker run -v $X:/x "$IMAGE"' ask "Can't tell which host path \`\$X\` mounts"
+}
+
+@test "docker-safety-hook: 398 follow-up: unresolved --network value asks" {
+  require_command jq
+  expect_decision 'docker run --network $N img' ask "Can't tell what \`\$N\` expands to"
+}
+
+@test "docker-safety-hook: 398 follow-up: rm of a variable container asks" {
+  require_command jq
+  expect_decision 'docker rm $c' ask "Destructive"
+}
+
+@test "docker-safety-hook: 398 follow-up: kill of a substitution asks" {
+  require_command jq
+  expect_decision 'docker kill $(docker ps -q)' ask "Destructive"
+}
+
+@test "docker-safety-hook: 398 follow-up: known --privileged value as image asks" {
+  require_command jq
+  expect_decision 'F=--privileged; docker run $F img' ask "Can't tell what \`\$F\` expands to"
+}
+
+@test "docker-safety-hook: 398 follow-up: known -v /:/h value with a space asks" {
+  require_command jq
+  expect_decision 'F="-v /:/h"; docker run $F img' ask "Can't tell what \`\$F\` expands to"
+}
+
+@test "docker-safety-hook: 398 follow-up: known -v value then root path asks" {
+  require_command jq
+  expect_decision 'F=-v; docker run $F /:/h img' ask "Can't tell what \`\$F\` expands to"
+}
+
+@test "docker-safety-hook: 398 follow-up: unknown subcommand then --privileged asks" {
+  require_command jq
+  expect_decision 'docker $C --privileged img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 follow-up: unknown subcommand then root mount asks" {
+  require_command jq
+  expect_decision 'docker $C -v /:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 follow-up: substitution naming a flag as subcommand asks" {
+  require_command jq
+  expect_decision 'docker $(echo --privileged) run img' ask "Can't tell what"
+}
+
+@test "docker-safety-hook: 398 follow-up: docker in a variable, multi-word value asks" {
+  require_command jq
+  expect_decision 'D="docker run --privileged"; $D img' ask
+}
+
+@test "docker-safety-hook: 398 follow-up: unknown command name then root mount asks" {
+  require_command jq
+  expect_decision '$D run -v /:/h img # docker' ask "runs docker"
+}
+
+@test "docker-safety-hook: 398 follow-up: expansion as a long option name asks" {
+  require_command jq
+  expect_decision 'docker run --$X img' ask "Can't tell what \`--\$X\` expands to"
+}
+
+@test "docker-safety-hook: 398 follow-up: expansion as a short option name asks" {
+  require_command jq
+  expect_decision 'docker run -$X img' ask "Can't tell what \`-\$X\` expands to"
+}
+
+@test "docker-safety-hook: 398 follow-up: \${X:---privileged} as image asks" {
+  require_command jq
+  expect_decision 'docker run ${X:---privileged} img' ask "Can't tell what"
+}
+
+@test "docker-safety-hook: 398 follow-up: substitution text with -v and a mount asks" {
+  require_command jq
+  expect_decision 'docker run $(echo -v /:/h) img' ask "Can't tell what"
+}
+
+@test "docker-safety-hook: 398 follow-up: echoed docker command piped to sh asks" {
+  require_command jq
+  expect_decision 'echo "docker run -v /:/h img" | sh' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 follow-up: substitution ending in -v before a root path asks" {
+  require_command jq
+  expect_decision 'docker run $(echo -v) /:/h img' ask "Can't tell what"
+}
+
+@test "docker-safety-hook: 398 follow-up: literal option variable used in a loop asks" {
+  require_command jq
+  expect_decision 'F="-v /:/h"; for x in 1; do docker run $F img; done' ask "Can't tell what \`\$F\` expands to"
 }

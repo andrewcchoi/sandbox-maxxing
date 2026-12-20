@@ -28,7 +28,11 @@
 #      a `run`, not an `rm`, and `docker exec c rm /tmp/f` is an `exec`.
 #   4. run/create/exec flags are read only up to the image / container /
 #      service name; what follows is the container's own command line, so
-#      `docker exec app pytest -v` is not a volume mount.
+#      `docker exec app pytest -v` is not a volume mount. An unresolvable
+#      expansion there or as the subcommand ($c, "$IMAGE", $(...)) may be
+#      empty or a flag: options after it are still read, and it asks only if
+#      one is dangerous or its own text names one. `docker run $FLAGS img`
+#      passes (accepted limit).
 #
 # Like any static check over command text, this can be routed around with
 # eval-built strings, aliases, or scripts. It is a guard against accidents,
@@ -64,8 +68,7 @@ HOOK_CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null) || HOOK_CWD=""
 # so d\ocker and d"o"cker still get parsed)
 printf '%s' "$COMMAND" | tr -d "\\\\\"'" | grep -qi 'docker' || exit 0
 
-# Lowercase without bash-4 ${var,,} (macOS ships bash 3.2). Forks, so it is
-# only used on a handful of values; whole segments are lowercased in one pass.
+# Lowercase without bash-4 ${var,,} (macOS ships bash 3.2). Forks: use sparingly.
 lc() { printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'; }
 
 # Drop heredoc bodies that are data. A body is kept when the line that opens
@@ -168,38 +171,17 @@ strip_interp_code() {
 }
 
 emit_ask() {
-    jq -n --arg reason "$1" '{
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "ask",
-        permissionDecisionReason: $reason
-      }
-    }'
+    jq -n --arg reason "$1" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $reason}}'
 }
 
 # docker global options that consume the next token as their value
 # (names are lowercased before matching, so -H arrives as -h)
-is_global_value_opt() {
-    case "$1" in
-        -c|--context|-h|--host|--config|-l|--log-level|--tlscacert|--tlscert|--tlskey) return 0 ;;
-    esac
-    return 1
-}
+is_global_value_opt() { case "$1" in -c|--context|-h|--host|--config|-l|--log-level|--tlscacert|--tlscert|--tlskey) return 0 ;; esac; return 1; }
 
 # docker compose options that consume the next token as their value
-is_compose_value_opt() {
-    case "$1" in
-        -f|--file|-p|--project-name|--project-directory|--env-file|--profile|--ansi|--parallel|--progress) return 0 ;;
-    esac
-    return 1
-}
+is_compose_value_opt() { case "$1" in -f|--file|-p|--project-name|--project-directory|--env-file|--profile|--ansi|--parallel|--progress) return 0 ;; esac; return 1; }
 
-is_mgmt_group() {
-    case "$1" in
-        container|image|system|volume|network|builder|buildx|context|plugin|swarm|node|service|stack|secret|config|manifest|trust|checkpoint) return 0 ;;
-    esac
-    return 1
-}
+is_mgmt_group() { case "$1" in container|image|system|volume|network|builder|buildx|context|plugin|swarm|node|service|stack|secret|config|manifest|trust|checkpoint) return 0 ;; esac; return 1; }
 
 # Split shell text into simple-command segments, one POSIX awk pass.
 # Output (all fields tab-separated):
@@ -634,8 +616,10 @@ start_list() {
 }
 
 # lookup NAME VIEW PWD SQ -> REPLY. PWD is "" when the cwd isn't known.
-# In code from single quotes (SQ=1) only $HOME and $PWD are known.
+# In code from single quotes (SQ=1) only $HOME and $PWD are known. LK is the
+# variable's known state (1 known, 2 see do_assign, 0 otherwise).
 lookup() {
+    LK=0
     case "$1" in
         HOME) [ "$HOME_UNK" = 0 ] && [ "$CUR_FOREIGN" = 0 ] && [ -n "${HOME:-}" ] || return 1; REPLY="$HOME"; return 0 ;;
         PWD) [ -n "$3" ] || return 1; REPLY="$3"; return 0 ;;
@@ -645,11 +629,11 @@ lookup() {
     while [ "$i" -lt "$n" ]; do
         if [ "${VN[i]}" = "$1" ]; then
             if [ "$2" = 1 ]; then
-                [ "${K1[i]}" = 1 ] || return 1; REPLY="${V1[i]}"
+                LK="${K1[i]}"; REPLY="${V1[i]}"
             else
-                [ "${K0[i]}" = 1 ] || return 1; REPLY="${V0[i]}"
+                LK="${K0[i]}"; REPLY="${V0[i]}"
             fi
-            return 0
+            [ "$LK" = 1 ]; return
         fi
         i=$((i + 1))
     done
@@ -714,6 +698,9 @@ do_assign() {
             # Unquoted $NAME later would glob, split or tilde-expand these.
             case "$v" in *[[:space:]]*|*'*'*|*'?'*|*'['*|*'~'*|*'$'*) ;; *) known=1 ;; esac
         fi
+        # 2: not trackable, but the literal starts with an option (F="-v /:/h").
+        p="${val#"${val%%[![:space:]]*}"}"
+        case "$known$p" in 0-*) known=2 ;; esac
     fi
     var_idx "$name"
     case "$2" in
@@ -780,8 +767,7 @@ src_one() {
         .*|*/*) [ -n "$2" ] && [ "$REL_UNK" = 0 ] || return 2; path="$2/$1" ;;
         *) return 1 ;;
     esac
-    is_sensitive_abs "$path" && return 0
-    return 1
+    is_sensitive_abs "$path"
 }
 
 # check_src RAW KIND: expand RAW against every cwd candidate, then check the
@@ -865,11 +851,7 @@ is_dangerous_mount() {
 opt_value_dangerous() {
     local v="$2"
     case "$v" in
-        *'$'*)
-            if subst_vars "$v" "$CUR_VIEW" "" "$CUR_SQ"; then v="$REPLY"; else
-                set_unresolved opt "$2"; return 1
-            fi
-            ;;
+        *'$'*) subst_vars "$v" "$CUR_VIEW" "" "$CUR_SQ" || { set_unresolved opt "$2"; return 1; }; v="$REPLY" ;;
     esac
     case "$1" in
         --device) case "$v" in /dev/*) return 0 ;; esac; return 1 ;;
@@ -885,24 +867,51 @@ opt_value_dangerous() {
 
 # Unquoted brace expansion turns one word into several (--{privileged,rm}).
 # Quotes are gone by now, so any {a,b} or {1..3} counts.
-has_braces() {
-    case "$1" in *'{'*','*'}'*|*'{'*'..'*'}'*) return 0 ;; esac
-    return 1
-}
+has_braces() { case "$1" in *'{'*','*'}'*|*'{'*'..'*'}'*) return 0 ;; esac; return 1; }
 
-# The first positional (image, container or service). If it is an
-# expansion we can't resolve, it might be a flag such as --privileged.
-check_positional() {
-    has_braces "$1" && { set_unresolved opt "$1"; return 0; }
-    case "$1" in
-        *'$'*)
-            if subst_vars "$1" "$CUR_VIEW" "" "$CUR_SQ"; then
-                case "$REPLY" in -*|*[[:space:]]*) set_unresolved opt "$1" ;; esac
-            else
-                set_unresolved opt "$1"
-            fi
-            ;;
+# Does a substitution in word $1 name a dangerous option in its own text
+# ($(echo --privileged), ${X:---privileged}, $(echo -v /:/h))? -v counts
+# only before a word with `:` or at the end, so `grep -v x` doesn't.
+# A subshell, so `set -f` stays local.
+has_evidence() (
+    s="$1"; IFS=$' \t\n'; set -f
+    while :; do
+        case "$s" in *'$['*) ;; *) exit 1 ;; esac
+        s="${s#*\$\[}"; num="${s%%]*}"; s="${s#*]}"
+        case "$num" in ''|0|*[!0-9]*) continue ;; esac
+        prev=""
+        for w in $(lc "${SUBTXT[num]:-}"); do
+            o=""; case "$w" in *--*) o="--${w##*--}"; o="${o%%[=\}\)\"\']*}" ;; esac
+            case "$o" in
+                --privileged|--use-api-socket|--cap-add|--security-opt|--device|--net|--network|--pid|--ipc|--uts|--userns|--volume|--mount) exit 0 ;;
+            esac
+            case "$prev:$w" in -v:*:*|*:-v?*:*) exit 0 ;; esac
+            prev="$w"
+        done
+        case "$prev" in -v|-v[\)\`\}\"\']*) exit 0 ;; esac
+    done
+)
+
+# The first positional (image, container or service). Returns 0 for an
+# unresolvable expansion with no sign of danger (it may be empty or a flag,
+# so the caller reads on). Asks on braces, a known value that is an option or
+# splits, a variable last assigned a literal option (F="-v /:/h", even where
+# values aren't trusted) and substitution text naming a dangerous flag.
+pos_word() {
+    local name
+    has_braces "$1" && { set_unresolved opt "$1"; return 1; }
+    case "$1" in *'$'*) ;; *) return 1 ;; esac
+    if subst_vars "$1" "$CUR_VIEW" "" "$CUR_SQ"; then
+        case "$REPLY" in -*|*[[:space:]]*) set_unresolved opt "$1" ;; esac
+        return 1
+    fi
+    name="${1#\$}"; name="${name#\{}"; name="${name%\}}"; LK=0
+    case "$name" in
+        ''|[0-9]*|*[!A-Za-z0-9_]*) ;;
+        *) lookup "$name" "$CUR_VIEW" "" "$CUR_SQ" && case "$REPLY" in -*) LK=2 ;; esac ;;
     esac
+    if [ "$LK" = 2 ] || has_evidence "$1"; then set_unresolved opt "$1"; return 1; fi
+    return 0
 }
 
 # Long run/create/exec (and compose run) flags that take no value. Any other
@@ -937,16 +946,15 @@ short_takes_next() {
 # positional (image, container or service): everything after it is the
 # container's own command line. Returns 0 if any dangerous flag is present.
 # Options it can't read (an expansion as a flag, or as a mount source) set
-# UNRESOLVED and the scan goes on.
+# UNRESOLVED and the scan goes on, as it does past an unresolved positional.
 has_privileged_flags() {
-    local i="$1" n=${#toks[@]} tok ltok next lnext rest r
+    local i="$1" n=${#toks[@]} tok ltok next rest r
     while ((i < n)); do
-        tok="${toks[i]}"; ltok="${ltoks[i]}"
-        next="${toks[i+1]:-}"; lnext="${ltoks[i+1]:-}"
+        tok="${toks[i]}"; ltok="${ltoks[i]}"; next="${toks[i+1]:-}"
         case "$tok" in
-            --) check_positional "$next"; return 1 ;;
+            --) pos_word "$next"; return 1 ;;
             -?*) ;;
-            *) check_positional "$tok"; return 1 ;;
+            *) pos_word "$tok" || return 1; ((i++)); continue ;;
         esac
         case "$tok" in
             --*) case "${tok%%=*}" in *'$'*) set_unresolved opt "$tok" ;; esac ;;
@@ -969,11 +977,7 @@ has_privileged_flags() {
             # never match because the second char must be a letter.
             -v?*|-[a-z]*v*)
                 rest="${tok#-}"; rest="${rest#*[vV]}"; rest="${rest#=}"
-                if [ -n "$rest" ]; then
-                    is_dangerous_volume "$rest" && return 0
-                else
-                    is_dangerous_volume "$next" && return 0
-                fi
+                is_dangerous_volume "${rest:-$next}" && return 0
                 ;;
             --mount=*) is_dangerous_mount "${tok#*=}" && return 0 ;;
             --mount) is_dangerous_mount "$next" && return 0 ;;
@@ -1049,7 +1053,9 @@ classify() {
     [ -n "$sub" ] || return 0
 
     case "$sub" in
-        '$') set_unresolved opt "${toks[i]}" ;;
+        # An unknown subcommand may be run: read the options after it.
+        '$') if has_braces "${toks[i]}" || has_evidence "${toks[i]}"; then set_unresolved opt "${toks[i]}"
+             elif has_privileged_flags $((i + 1)); then PRIVILEGED=1; fi ;;
         rm|rmi|remove|kill|prune|down) DESTRUCTIVE=1 ;;
         stop|restart|pause) DISRUPTIVE=1 ;;
         run|create|exec)
@@ -1099,18 +1105,12 @@ handle_segment() {
         else mode=none; fi
         case "$mut" in
             A) for ((k = 0; k < ${#toks[@]}; k++)); do do_assign "${toks[k]}" "$mode"; done ;;
-            E)
-                for ((k = 1; k < ${#toks[@]}; k++)); do
-                    case "${toks[k]}" in
-                        [A-Za-z_]*=*) do_assign "${toks[k]}" "$mode" ;;
-                    esac
-                done
-                ;;
-            X)
-                for ((k = 1; k < ${#toks[@]}; k++)); do
+            E) for ((k = 1; k < ${#toks[@]}; k++)); do
+                    case "${toks[k]}" in [A-Za-z_]*=*) do_assign "${toks[k]}" "$mode" ;; esac
+                done ;;
+            X) for ((k = 1; k < ${#toks[@]}; k++)); do
                     case "${toks[k]}" in -*) ;; *) forget_var "${toks[k]}" ;; esac
-                done
-                ;;
+                done ;;
             C) do_cd "$mode" ;;
         esac
         view=0; [ "$chain" = 1 ] && view=1
