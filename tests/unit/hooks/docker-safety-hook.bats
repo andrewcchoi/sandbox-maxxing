@@ -998,7 +998,7 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
   assert_output_contains "Can't tell which host path"
 }
 
-@test "docker-safety-hook: prompts on relative source after cd" {
+@test "docker-safety-hook: prompts on relative source after cd to a literal sensitive dir" {
   require_command jq
 
   input=$(jq_hook_input 'cd / && docker run -v .:/h img')
@@ -1007,6 +1007,27 @@ jq_hook_input() { printf '%b' "$1" | jq -Rs '{tool_name:"Bash",tool_input:{comma
   assert_success
   assert_output_contains '"permissionDecision": "ask"'
   assert_output_contains "Privileged"
+}
+
+@test "docker-safety-hook: allows relative source after cd to a literal absolute dir" {
+  require_command jq
+
+  input=$(jq_hook_input 'cd /home/user/project && docker run -v ./src:/src img')
+  run bash "$HOOK_SCRIPT" <<< "$input"
+
+  assert_success
+  [ -z "$output" ]
+}
+
+@test "docker-safety-hook: prompts on relative source after a cd that can't be resolved" {
+  require_command jq
+
+  input=$(jq_hook_input 'cd sub && docker run -v .:/h img')
+  run bash "$HOOK_SCRIPT" <<< "$input"
+
+  assert_success
+  assert_output_contains '"permissionDecision": "ask"'
+  assert_output_contains "Can't tell which host path \`.\` mounts"
 }
 
 @test "docker-safety-hook: prompts on ~ after inline HOME= prefix" {
@@ -1493,4 +1514,456 @@ hook_decision() {
   hook_decision 'docker run --rm --name "$(date +%s)" -v /var/run/docker.sock:/var/run/docker.sock img sh'
   [ "$decision" = ask ]
   assert_output_contains "Privileged"
+}
+
+# expect_decision CMD ask|pass [MESSAGE-SUBSTRING]
+expect_decision() {
+  hook_decision "$1"
+  if [ "$decision" != "$2" ]; then
+    echo "expected $2, got $decision for: $1" >&2
+    echo "$output" >&2
+    return 1
+  fi
+  if [ -n "${3:-}" ]; then assert_output_contains "$3"; fi
+}
+
+# --- Issue #398: unresolved sources get their own message ---
+
+@test "docker-safety-hook: unresolved mount message names the variable source" {
+  require_command jq
+  expect_decision 'docker run --rm -v $S/a.py:/a.py:ro img' ask "Can't tell which host path \`\$S/a.py\` mounts. Use a literal absolute path to avoid this prompt."
+}
+
+@test "docker-safety-hook: unresolved mount message names a substitution as written" {
+  require_command jq
+  expect_decision 'docker run -v "$(pwd)/x":/h img' ask "Can't tell which host path \`\$(pwd)/x\` mounts"
+}
+
+@test "docker-safety-hook: unresolved --mount message names the src field" {
+  require_command jq
+  expect_decision 'docker run --mount type=bind,src=$(pwd),dst=/w img' ask "Can't tell which host path \`\$(pwd)\` mounts"
+}
+
+@test "docker-safety-hook: Privileged message wins over an unresolved source" {
+  require_command jq
+  expect_decision 'docker run -v $X:/x --privileged img' ask "Privileged"
+}
+
+@test "docker-safety-hook: substitution as a whole option asks" {
+  require_command jq
+  expect_decision 'docker run $(echo --privileged) img' ask "Can't tell what \`\$(echo --privileged)\` expands to"
+}
+
+@test "docker-safety-hook: variable in the image slot asks" {
+  require_command jq
+  expect_decision 'docker run --rm "$IMAGE" true' ask "Can't tell what"
+}
+
+@test "docker-safety-hook: known literal variable in the image slot passes" {
+  require_command jq
+  expect_decision 'IMG=alpine; docker run --rm $IMG true' pass
+}
+
+# --- Issue #398: keep asking when the value isn't certain ---
+
+@test "docker-safety-hook: 398 keep asking: variable reassigned before docker" {
+  require_command jq
+  expect_decision 'S=/tmp/scratch; S=/; docker run -v $S:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 keep asking: later assignment in the same statement wins" {
+  require_command jq
+  expect_decision 'S=/tmp/scratch S=/; docker run -v $S:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 keep asking: value built from another known value" {
+  require_command jq
+  expect_decision 'A=/; S=$A; docker run -v $S:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 keep asking: .. in a literal value" {
+  require_command jq
+  expect_decision 'S=/tmp/../; docker run -v $S:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 keep asking: append assignment" {
+  require_command jq
+  expect_decision 'S=/tmp; S+=/..; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: value from command substitution" {
+  require_command jq
+  expect_decision 'S=$(pwd); docker run -v $S:/h img' ask "Can't tell which host path \`\$S\` mounts"
+}
+
+@test "docker-safety-hook: 398 keep asking: value from backticks" {
+  require_command jq
+  expect_decision 'S=`pwd`; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: read" {
+  require_command jq
+  expect_decision 'S=/tmp/scratch; read -r S; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: assignment inside a loop" {
+  require_command jq
+  expect_decision 'S=/tmp; for S in /; do docker run -v $S:/h img; done' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: assignment after docker in a loop body" {
+  require_command jq
+  expect_decision 'S=/tmp; while :; do docker run -v $S:/h img; S=/; done' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: assignment inside if" {
+  require_command jq
+  expect_decision 'S=/; if true; then S=/tmp; fi; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: assignment in a function" {
+  require_command jq
+  expect_decision 'S=/; f() { S=/tmp; }; f; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: assignment in a subshell" {
+  require_command jq
+  expect_decision 'S=/; (S=/tmp); docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: assignment in a pipeline" {
+  require_command jq
+  expect_decision 'S=/; S=/tmp | cat; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: assignment that may not run (&&)" {
+  require_command jq
+  expect_decision 'S=/; false && S=/tmp; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: assignment across a newline after &&" {
+  require_command jq
+  expect_decision 'S=/; false &&\nS=/tmp\ndocker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: prefix assignment on docker itself" {
+  require_command jq
+  expect_decision 'S=/tmp docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: variable names are case sensitive" {
+  require_command jq
+  expect_decision 's=/tmp; S=/; docker run -v $S:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 keep asking: \$Sx is a different variable" {
+  require_command jq
+  expect_decision 'S=/tmp; docker run -v $Sx:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: \${S:-/} operator" {
+  require_command jq
+  expect_decision 'docker run -v ${S:-/}:/h img' ask "Can't tell which host path \`\${S:-/}\` mounts"
+}
+
+@test "docker-safety-hook: 398 keep asking: eval" {
+  require_command jq
+  expect_decision 'S=/tmp; eval S=/; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: source" {
+  require_command jq
+  expect_decision 'S=/tmp; source ./env.sh; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: arithmetic assignment" {
+  require_command jq
+  expect_decision 'S=/tmp/a/b; ((S=0)); docker run -v $S/../..:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: default assignment \${S:=/}" {
+  require_command jq
+  expect_decision 'unset S; : ${S:=/}; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: unset" {
+  require_command jq
+  expect_decision 'S=/tmp; unset S; docker run -v $S/etc:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: export of a new value" {
+  require_command jq
+  expect_decision 'S=/tmp; export S=/; docker run -v $S:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 keep asking: IFS change" {
+  require_command jq
+  expect_decision 'S=/tmp; IFS=/; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: shell-managed variable" {
+  require_command jq
+  expect_decision 'RANDOM=/srv/x; docker run -v $RANDOM/..:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: glob in a value" {
+  require_command jq
+  expect_decision 'S=/e*c; docker run -v $S:/h img' ask
+}
+
+@test "docker-safety-hook: 398 keep asking: assignment in a heredoc fed to bash" {
+  require_command jq
+  expect_decision "S=/; bash <<'EOF'\nS=/tmp\nEOF\ndocker run -v \$S:/h img" ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 keep asking: assignment in heredoc data with a substitution" {
+  require_command jq
+  expect_decision 'S=/; cat <<EOF\nS=/tmp; $(date)\nEOF\ndocker run -v $S:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 keep asking: this shell's variables don't reach sh -c '...'" {
+  require_command jq
+  expect_decision "S=/tmp; sh -c 'docker run -v \$S:/h img'" ask
+}
+
+# --- Issue #398: cd ---
+
+@test "docker-safety-hook: 398 cd: later cd to / wins" {
+  require_command jq
+  expect_decision 'cd /tmp; cd /; docker run -v .:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 cd: a cd that may fail checks the old dir too" {
+  require_command jq
+  expect_decision 'cd /nonexistent/a/b/c; docker run -v ../../../..:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 cd: cd || cd / checks both" {
+  require_command jq
+  expect_decision 'cd /tmp || cd /; docker run -v .:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 cd: cd - asks" {
+  require_command jq
+  expect_decision 'cd -; docker run -v .:/h img' ask "Can't tell which host path"
+}
+
+@test "docker-safety-hook: 398 cd: bare cd asks" {
+  require_command jq
+  expect_decision 'cd; docker run -v .:/h img' ask
+}
+
+@test "docker-safety-hook: 398 cd: cd to an unknown variable asks" {
+  require_command jq
+  expect_decision 'cd $X; docker run -v .:/h img' ask
+}
+
+@test "docker-safety-hook: 398 cd: relative cd asks" {
+  require_command jq
+  expect_decision 'cd ..; docker run -v ./x:/h img' ask
+}
+
+@test "docker-safety-hook: 398 cd: cd -P asks" {
+  require_command jq
+  expect_decision 'cd -P /tmp; docker run -v .:/h img' ask
+}
+
+@test "docker-safety-hook: 398 cd: pushd asks" {
+  require_command jq
+  expect_decision 'pushd /tmp; docker run -v ./x:/h img' ask
+}
+
+@test "docker-safety-hook: 398 cd: cd in a subshell asks" {
+  require_command jq
+  expect_decision '(cd /tmp); docker run -v ./x:/h img' ask
+}
+
+@test "docker-safety-hook: 398 cd: CDPATH change asks" {
+  require_command jq
+  expect_decision 'CDPATH=/; cd /tmp; docker run -v ./x:/h img' ask
+}
+
+@test "docker-safety-hook: 398 cd: \$PWD after a literal cd && resolves" {
+  require_command jq
+  expect_decision 'cd /home/user/project && S=$PWD/src && docker run -v $S:/s img' pass
+}
+
+@test "docker-safety-hook: 398 cd: cd with redirection is still literal" {
+  require_command jq
+  expect_decision 'cd /home/user/project 2>/dev/null && docker run -v ./x:/x img' pass
+}
+
+@test "docker-safety-hook: 398 cd: symlink to / as cd target asks" {
+  require_command jq
+  local link="$BATS_TEST_TMPDIR/rootlink"; ln -sfn / "$link"
+  expect_decision "cd $link; docker run -v ./etc:/h img" ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 cd: cd inside sh -c asks" {
+  require_command jq
+  expect_decision "bash -c 'cd / && docker run -v .:/h img'" ask
+}
+
+@test "docker-safety-hook: 398 cd: sudo -i runs docker in another dir" {
+  require_command jq
+  expect_decision 'sudo -i docker run -v .:/h img' ask
+}
+
+@test "docker-safety-hook: 398 cd: find -execdir runs docker in another dir" {
+  require_command jq
+  expect_decision 'find / -maxdepth 0 -execdir docker run -v .:/h img \;' ask
+}
+
+@test "docker-safety-hook: 398 cd: ssh runs quoted docker elsewhere" {
+  require_command jq
+  expect_decision "ssh root@host 'docker run -v .:/h img'" ask
+}
+
+@test "docker-safety-hook: 398 cd: compose run relative source asks" {
+  require_command jq
+  expect_decision 'docker compose --project-directory / run -v .:/h app' ask
+}
+
+# --- Issue #398: options after substitutions ---
+
+@test "docker-safety-hook: 398 subst: nested substitution" {
+  require_command jq
+  expect_decision 'docker run --user $(id $(whoami) -u) -v /:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: ) inside quotes in a substitution" {
+  require_command jq
+  expect_decision 'docker run --user "$(echo ")")" -v /:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: ( inside quotes in a substitution" {
+  require_command jq
+  expect_decision "docker run --user \$(echo '(') -v /:/h img" ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: backticks inside double quotes" {
+  require_command jq
+  expect_decision 'docker run --user "`id -u`" -v /:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: arithmetic expansion" {
+  require_command jq
+  expect_decision 'docker run --cpus $((1+2)) -v /:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: substitution inside \${...}" {
+  require_command jq
+  expect_decision 'docker run --user ${X:-$(id -u)} -v /:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: ) in a \${...} default" {
+  require_command jq
+  expect_decision 'docker run --user ${U:-)} --privileged img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: process substitution" {
+  require_command jq
+  expect_decision 'docker run --env-file <(env) -v /:/h img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: docker rm inside a run's arguments" {
+  require_command jq
+  expect_decision 'docker run --name $(docker rm x) img' ask "Destructive"
+}
+
+@test "docker-safety-hook: 398 subst: second docker command after a substitution" {
+  require_command jq
+  expect_decision 'docker run --name x img; docker run --user $(id -u) --privileged img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: comment with ) inside a substitution" {
+  require_command jq
+  expect_decision 'docker run --user $(id -u # )\n) --privileged img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: case inside a substitution asks" {
+  require_command jq
+  expect_decision 'docker run --user $(case x in x) echo 0;; esac) --privileged img' ask
+}
+
+@test "docker-safety-hook: 398 subst: heredoc inside a substitution" {
+  require_command jq
+  expect_decision 'docker run --user $(cat <<EOF\n0\nEOF\n) --privileged img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 subst: unquoted empty substitution before a mount" {
+  require_command jq
+  expect_decision 'docker run -it --rm $(echo) -v /:/h img' ask
+}
+
+@test "docker-safety-hook: 398 subst: substitution in the subcommand slot" {
+  require_command jq
+  expect_decision 'docker $(echo run) --privileged img' ask
+}
+
+@test "docker-safety-hook: 398 subst: substitution in a security option value" {
+  require_command jq
+  expect_decision 'docker run --network=$(echo host) img' ask "Can't tell what"
+}
+
+@test "docker-safety-hook: 398 subst: allows --user \$(id -u) with a literal mount" {
+  require_command jq
+  expect_decision 'docker run --rm --user $(id -u):$(id -g) -v ./src:/src img' pass
+}
+
+# --- Issue #398: other gaps found while testing ---
+
+@test "docker-safety-hook: 398 gap: redirection before a flag" {
+  require_command jq
+  expect_decision 'docker run 2>/dev/null --privileged img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 gap: fd close before a flag" {
+  require_command jq
+  expect_decision 'docker run 2>&- --privileged img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 gap: brace expansion into a flag" {
+  require_command jq
+  expect_decision 'docker run --{privileged,rm} img' ask
+}
+
+@test "docker-safety-hook: 398 gap: brace expansion in a value" {
+  require_command jq
+  expect_decision 'docker run -e {X=1,--privileged} img' ask
+}
+
+@test "docker-safety-hook: 398 gap: docker command from a variable" {
+  require_command jq
+  expect_decision 'X=docker; $X run --privileged img' ask "runs docker"
+}
+
+@test "docker-safety-hook: 398 gap: \$'eval' as a command" {
+  require_command jq
+  expect_decision "\$'eval' 'cd /'; docker run -v .:/h img" ask
+}
+
+@test "docker-safety-hook: 398 gap: --use-api-socket" {
+  require_command jq
+  expect_decision 'docker run --use-api-socket img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 gap: docker.exe" {
+  require_command jq
+  expect_decision 'docker.exe run --privileged img' ask "Privileged"
+}
+
+@test "docker-safety-hook: 398 allows: quoted name containing a flag" {
+  require_command jq
+  expect_decision 'docker run --name "x --privileged" img' pass
+}
+
+@test "docker-safety-hook: 398 allows: apostrophe in a commit message before docker" {
+  require_command jq
+  expect_decision "git commit -m \"don't cd into it\" && docker run -v ./x:/x img" pass
+}
+
+@test "docker-safety-hook: 398 allows: \$(date) in nested quotes of sh -c" {
+  require_command jq
+  expect_decision 'sh -c "echo \\"$(date)\\" && docker run -v ./x:/x img"' pass
 }
