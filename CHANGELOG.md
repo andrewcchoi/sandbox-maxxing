@@ -7,6 +7,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [4.13.13] - 2026-12-20
+
 ### Security
 - **Strict firewall: SSH only to git hosts, and no `gist.github.com` (#379)**: `init-firewall.sh` accepted outbound port 22 to *any* host, so code in the container could send data anywhere over SSH, bypassing the domain allowlist. `gist.github.com` was also allowlisted, a one-command paste-out channel.
   - Port 22 now goes only to a new `git-ssh-hosts` ipset: GitHub's published `git` ranges plus the resolved IPs of `GIT_SSH_HOSTS` (default `github.com`, `gitlab.com`, `bitbucket.org`). All other port-22 traffic is rejected before the allowlist rule, which accepts any port, so SSH to other allowlisted domains (PyPI, npm, ...) is blocked too. Add self-hosted git servers to `GIT_SSH_HOSTS`.

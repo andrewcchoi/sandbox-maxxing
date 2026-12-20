@@ -66,7 +66,7 @@ Each entry is a ready-to-paste `mcpServers` entry. Drop the catalog-only fields
 | `playwright` | `npx @playwright/mcp --headless` | A browser in the image (see below) |
 
 The older `@modelcontextprotocol/server-{sqlite,fetch,postgres,github,puppeteer,brave-search,slack,gdrive}`
-npm packages were removed from the catalog in v4.13.12 (#386): they are archived, deprecated, or were
+npm packages were removed from the catalog in v4.13.13 (#386): they are archived, deprecated, or were
 never published to npm.
 
 ## Credentials
