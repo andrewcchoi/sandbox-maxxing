@@ -16,6 +16,19 @@ Prompts for confirmation on potentially destructive Docker commands.
 - **Prompted:** `docker prune`, `docker rm`, `docker rmi`, `docker kill`, `docker compose down` (destructive operations that can cause data loss)
 - **Prompted:** `docker stop`, `docker restart`, `docker pause` (disruptive operations that can cause service interruption)
 - **Prompted:** `docker --privileged`, `--cap-add=ALL`, `--pid=host`, `--net=host`, root volume mounts (security risks requiring elevated access)
+- **Prompted:** mount sources it can't resolve, with their own message: ``Can't tell which host path `$S/a.py` mounts. Use a literal absolute path to avoid this prompt.``
+
+**How mount sources are resolved:** relative paths, `~`, `$HOME` and `$PWD` resolve against the command's working directory. Earlier literal statements in the same command are followed: `NAME=value`, `export NAME=value` and `cd /absolute/path`, so `cd /home/user/project; docker run -v ./src:/src img` and `S=/tmp/scratch; docker run -v $S/a.py:/a.py img` don't prompt. When a value can't be known for certain, the hook asks: `$(...)`, `read`, loops, functions, conditionals, `eval`/`source`, relative `cd`, and the like. A `cd` that might fail counts both the old and the new directory. To avoid the prompt, write a literal absolute path in `-v` / `--mount`.
+
+**Substitutions:** a `$(...)` or backtick span in a `docker run` line no longer hides the options after it. Its contents are checked as a command of their own. An expansion used as an option name (`--$X`, `-$X`) or as the value of `--network`, `--cap-add`, `--security-opt` or `--device` asks when it can't be resolved.
+
+**Expansions as image, container, subcommand or command name:** `docker exec $c ls`, `docker run --rm "$IMAGE"`, `docker exec $(docker compose ps -q app) sh` and `$P -tAc "select 1"` (with `P="docker exec db-1 psql"`) don't prompt. An unresolvable expansion in these places may be empty or an option, so the hook keeps reading the options after it and asks only on evidence of danger:
+- a dangerous option or an unresolvable mount follows it: `docker run $IMG -v /:/h img`, `docker $C --privileged img`
+- the variable was last assigned a literal option: `F=--privileged; docker run $F img`, `F="-v /:/h"; docker run $F img`
+- the substitution's own text names a dangerous option: `docker run $(echo --privileged) img`, `${X:---privileged}`
+- for a command name (`$D run ...`), only when the same words read as a docker command would prompt
+
+**Accepted limit:** an unresolvable variable in the image or container slot could hold a dangerous flag, as in `docker run $FLAGS img`. That passes, as it did before #398. An unknown subcommand followed only by plain words (`docker $X c1`) passes too, even though `$X` could be `rm`.
 
 **Timeout:** 5 seconds
 
