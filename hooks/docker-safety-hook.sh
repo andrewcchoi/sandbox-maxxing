@@ -67,13 +67,16 @@ lc() { printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'; }
 # POSIX awk only (macOS ships BWK awk).
 strip_heredocs() {
     awk '
-    function runs_shell(l,   s, n, i, a, w) {
-        s = l; gsub(/[;&|()]/, " ", s); n = split(s, a, /[ \t]+/)
+    # 1 = the line runs a shell, 2 = one that runs on another host, as
+    # another user or in a container (ssh, su, docker exec ...), 0 = neither.
+    function runs_shell(l,   s, n, i, a, w, r, f) {
+        s = l; gsub(/[;&|()]/, " ", s); n = split(s, a, /[ \t]+/); r = 0; f = 0
         for (i = 1; i <= n; i++) {
             w = a[i]; gsub(/["\047]/, "", w); sub(/^.*\//, "", w); w = tolower(w)
-            if (w ~ /^(sh|bash|zsh|dash|ksh|ash|ssh|eval|source|su)$/) return 1
+            if (w ~ /^(sh|bash|zsh|dash|ksh|ash|ssh|eval|source|su)$/) r = 1
+            if (w ~ /^(ssh|su|runuser|machinectl|pkexec|kubectl|docker|podman|nerdctl|chroot|nsenter|unshare)$/) f = 1
         }
-        return 0
+        return r ? r + f : 0
     }
     # Queue the delimiters of every unquoted << on line l.
     function scan(l,   n, i, c, q, rest, d, w, quoted, k) {
@@ -96,12 +99,13 @@ strip_heredocs() {
         }
     }
     # Kept body lines are wrapped in marker lines (\034H1 = runs in a
-    # child shell, \034H0 = data with substitutions, \034HE = end) so the
+    # child shell, \034H2 = in a shell elsewhere (ssh, su, docker exec),
+    # \034H0 = data with substitutions, \034HE = end) so the
     # tokenizer reads them as nested code, not statements of this shell.
     BEGIN { nq = 0; qi = 1; inb = 0 }
     {
         if (qi <= nq) {
-            if (!inb) { print "\034H" (keep[qi] ? 1 : 0); inb = 1 }
+            if (!inb) { print "\034H" keep[qi]; inb = 1 }
             t = $0; if (dash[qi]) sub(/^\t+/, "", t)
             if (t == delim[qi]) {
                 print "\034HE"; inb = 0; qi++
@@ -195,14 +199,16 @@ is_mgmt_group() {
 #   P <n> <text>                          original text of placeholder $[n]
 #   U <name>                              from here on, <name> is unknown
 #   W                                     from here on, the cwd is unknown
-#   S <kind> <list> <pos> <chain> <sq> <mut>, then a line of tokens and a
+#   S <kind> <list> <pos> <chain> <sq> <mut> <foreign>, then a line of tokens and a
 #     line of the same tokens lowercased. kind C = top-level command that
 #     runs in this shell, N = nested (subshell, substitution, quoted code,
 #     pipeline, background). list/pos/chain place it in its and-or list
 #     (chain=1: every connector before it in the list is &&). sq=1: code
 #     that came from single quotes (sh -c '...'), where this shell's
 #     variables don't apply. mut: A assignment-only, C cd, E export,
-#     X unset, - none.
+#     X unset, - none. foreign=1: the code runs on another host, as another
+#     user or in a container (ssh, su, sudo -i, docker exec), so its cwd
+#     and $HOME are unknown.
 # Segments are printed in execution order: a $(...) is printed before the
 # command it belongs to. Only segments with a docker token, or a C segment
 # that changes a variable or the cwd, are printed.
@@ -307,7 +313,7 @@ tokenize_shell() {
             inner = substr(s, i + 2, j - i - 2)
             if (inner ~ /(^|[^A-Za-z0-9_])case([^A-Za-z0-9_]|$)/) CASESUB = 1
             t = newsub("$(" inner ")")
-            nest(inner, sq, 0)
+            nest(inner, sq, 0, FOREIGN)
             RT = t; return j
         }
         if (c2 == "{") {
@@ -318,7 +324,7 @@ tokenize_shell() {
             # can assign through a variable whose value is S=0.
             if (index(inner, "=") || index(inner, "[") || inner ~ /^[^:]*:[^-=?+]/) TAINT = 1
             t = newsub("${" inner "}")
-            if (inner ~ /[$`]/) nest(inner, sq, 0)
+            if (inner ~ /[$`]/) nest(inner, sq, 0, FOREIGN)
             RT = t; return j
         }
         if (c2 == "[" && !ph) TAINT = 1
@@ -328,13 +334,13 @@ tokenize_shell() {
         j = match_bq(s, i + 1, n)
         inner = substr(s, i + 1, j - i - 1)
         t = newsub("`" inner "`")
-        nest(unbq(inner), sq, 0)
+        nest(unbq(inner), sq, 0, FOREIGN)
         RT = t; return j
     }
     # Double-quoted string starting after the opening quote at s[i].
     # Its text joins the current token; the string is also tokenized as
     # code of its own (sh -c "...") with substitutions already replaced.
-    function dquote(s, i, n, sq,   c, c2, qb) {
+    function dquote(s, i, n, sq, ph,   c, c2, qb) {
         qb = ""; HAVE = 1
         for (; i <= n; i++) {
             c = substr(s, i, 1)
@@ -346,11 +352,11 @@ tokenize_shell() {
                 if (c2 == "\"" || c2 == "\\" || c2 == "`") { addc(c2); qb = qb c2; continue }
                 addc("\\" c2); qb = qb "\\" c2; continue
             }
-            if (c == "$") { i = dollar(s, i, n, sq, 0); addc(RT); qb = qb RT; continue }
+            if (c == "$") { i = dollar(s, i, n, sq, ph); addc(RT); qb = qb RT; continue }
             if (c == "`") { i = bquote(s, i, n, sq); addc(RT); qb = qb RT; continue }
             addc(c); qb = qb c
         }
-        nest(qb, sq, 1)
+        nest(qb, sq, 1, FOREIGN || foreign())
         return i
     }
     function emit(kind,   k, d, j, cw, w, base, mut, name, lseg, dyn) {
@@ -402,7 +408,7 @@ tokenize_shell() {
             }
         }
         if (d <= NT || mut != "-" || dyn)
-            OUT = OUT "S\t" kind "\t" LIST "\t" POS "\t" CHAIN "\t" SQ "\t" mut "\n" SEG "\n" lseg "\n"
+            OUT = OUT "S\t" kind "\t" LIST "\t" POS "\t" CHAIN "\t" SQ "\t" mut "\t" FOREIGN "\n" SEG "\n" lseg "\n"
     }
     function endseg(term,   kind) {
         flushtok(); DROP = 0
@@ -421,14 +427,28 @@ tokenize_shell() {
     }
     # Tokenize nested code (only if it mentions docker: nested code runs in
     # a subshell or child shell, so it cannot change this shell).
-    function nest(text, sq, ph,   t, sSEG, sNT, sTOK, sHAVE, sLIST, sPOS, sCHAIN, sPIPE, sPEND, sDEPTH, sNEST, sSQ) {
+    # Is the current segment handing its quoted code to something that runs
+    # it on another host, as another user or in a container?
+    function foreign(   m, k, A, w, su) {
+        m = split(SEG, A, "\t"); if (HAVE) A[++m] = TOK
+        su = 0
+        for (k = 1; k <= m; k++) {
+            w = tolower(A[k]); sub(/^.*\//, "", w)
+            if (w ~ /^(ssh|su|runuser|machinectl|pkexec|kubectl|docker|docker\.exe|podman|nerdctl|chroot|nsenter|unshare)$/) return 1
+            if (w == "sudo" || w == "doas") su = 1
+            else if (su && (w ~ /^-[a-z]*[id]/ || w ~ /^--(login|chdir)/)) return 1
+        }
+        return 0
+    }
+    function nest(text, sq, ph, fo,   t, sSEG, sNT, sTOK, sHAVE, sLIST, sPOS, sCHAIN, sPIPE, sPEND, sDEPTH, sNEST, sSQ, sFO) {
         t = text; gsub(/[\\"\047]/, "", t)
         if (tolower(t) !~ /docker/) return
         sSEG = SEG; sNT = NT; sTOK = TOK; sHAVE = HAVE; sLIST = LIST; sPOS = POS
-        sCHAIN = CHAIN; sPIPE = PIPEIN; sPEND = PEND; sDEPTH = DEPTH; sNEST = NESTED; sSQ = SQ
+        sCHAIN = CHAIN; sPIPE = PIPEIN; sPEND = PEND; sDEPTH = DEPTH; sNEST = NESTED; sSQ = SQ; sFO = FOREIGN
+        FOREIGN = fo
         tokenize(text, 1, sq, ph)
         SEG = sSEG; NT = sNT; TOK = sTOK; HAVE = sHAVE; LIST = sLIST; POS = sPOS
-        CHAIN = sCHAIN; PIPEIN = sPIPE; PEND = sPEND; DEPTH = sDEPTH; NESTED = sNEST; SQ = sSQ
+        CHAIN = sCHAIN; PIPEIN = sPIPE; PEND = sPEND; DEPTH = sDEPTH; NESTED = sNEST; SQ = sSQ; FOREIGN = sFO
     }
     function tokenize(s, nested, sq, ph,   n, i, c, c2, j, inner, t) {
         SEG = ""; NT = 0; TOK = ""; HAVE = 0
@@ -446,7 +466,7 @@ tokenize_shell() {
             if (c == "\047") {
                 for (j = i + 1; j <= n && substr(s, j, 1) != "\047"; j++) ;
                 inner = substr(s, i + 1, j - i - 1)
-                nest(inner, 1, 0)
+                nest(inner, 1, 0, FOREIGN || foreign())
                 t = inner; gsub(/\$/, "$[0]", t); addc(t)
                 i = j; continue
             }
@@ -454,9 +474,9 @@ tokenize_shell() {
                 # Heredoc body: nested code (H1: fed to a shell) or data
                 # whose substitutions this shell runs (H0).
                 t = substr(s, i + 1, 2); j = skip_hd(s, i, n)
-                if (t == "H0" || t == "H1") {
+                if (t == "H0" || t == "H1" || t == "H2") {
                     inner = (substr(s, j - 2, 3) == "\034HE") ? substr(s, i + 4, j - i - 6) : substr(s, i + 4)
-                    nest(inner, (t == "H1") ? 1 : sq, 0)
+                    nest(inner, (t == "H0") ? sq : 1, 0, FOREIGN || t == "H2")
                 }
                 i = j; continue
             }
@@ -465,19 +485,19 @@ tokenize_shell() {
                 # $'...': escapes make the value opaque.
                 for (j = i + 2; j <= n && substr(s, j, 1) != "\047"; j++) if (substr(s, j, 1) == "\\") j++
                 inner = substr(s, i + 2, j - i - 2)
-                nest(inner, 1, 0)
+                nest(inner, 1, 0, FOREIGN || foreign())
                 t = inner; gsub(/\$/, "$[0]", t)
                 addc(index(t, "\\") ? "$[0]" t : t)
                 i = j; continue
             }
-            if (c == "\"") { i = dquote(s, i + 1, n, sq); continue }
+            if (c == "\"") { i = dquote(s, i + 1, n, sq, ph); continue }
             if (c == "`") { i = bquote(s, i, n, sq); addc(RT); continue }
             if (c == "$") { i = dollar(s, i, n, sq, ph); addc(RT); continue }
             if ((c == "<" || c == ">") && substr(s, i + 1, 1) == "(") {
                 j = match_paren(s, i + 2, n)
                 inner = substr(s, i + 2, j - i - 2)
                 t = newsub(c "(" inner ")")
-                nest(inner, sq, 0)
+                nest(inner, sq, 0, FOREIGN)
                 addc(t); i = j; continue
             }
             if (c == "<" || c == ">" || (c == "&" && substr(s, i + 1, 1) == ">")) {
@@ -521,7 +541,7 @@ tokenize_shell() {
     }
     { buf = buf $0 "\n" }
     END {
-        TAINT = 0; CASESUB = 0; NSUB = 0; LISTID = 0; OUT = ""; MAPS = ""; DROP = 0
+        TAINT = 0; CASESUB = 0; NSUB = 0; LISTID = 0; OUT = ""; MAPS = ""; DROP = 0; FOREIGN = 0
         tokenize(buf, 0, 0, 0)
         printf "G\t%d\t%d\n%s%s", TAINT, CASESUB, MAPS, OUT
     }'
@@ -574,6 +594,12 @@ C0=("$HOOK_CWD"); CU0=0; C1=("$HOOK_CWD"); CU1=0
 HOME_UNK=0
 CUR_LIST=""
 SUBTXT=()
+# Per docker invocation: CUR_FOREIGN=1 for code run on another host, as
+# another user or in a container; REL_UNK=1 when docker itself runs in
+# another directory (sudo -i, sudo -D, find -execdir, compose project dir),
+# so relative sources can't be resolved even though $PWD can.
+CUR_FOREIGN=0
+REL_UNK=0
 
 var_idx() {
     local i=0 n=${#VN[@]}
@@ -603,7 +629,7 @@ start_list() {
 # In code from single quotes (SQ=1) only $HOME and $PWD are known.
 lookup() {
     case "$1" in
-        HOME) [ "$HOME_UNK" = 0 ] && [ -n "${HOME:-}" ] || return 1; REPLY="$HOME"; return 0 ;;
+        HOME) [ "$HOME_UNK" = 0 ] && [ "$CUR_FOREIGN" = 0 ] && [ -n "${HOME:-}" ] || return 1; REPLY="$HOME"; return 0 ;;
         PWD) [ -n "$3" ] || return 1; REPLY="$3"; return 0 ;;
     esac
     [ "$4" = 0 ] || return 1
@@ -667,6 +693,11 @@ do_assign() {
     local name="${1%%=*}" val="${1#*=}" v="" known=0 p
     case "$name" in *+) forget_var "${name%+}"; return 0 ;; esac
     case "$name" in HOME|PWD|OLDPWD|CDPATH) forget_var "$name"; return 0 ;; esac
+    # Variables the shell changes by itself.
+    case "$name" in
+        _|RANDOM|SRANDOM|SECONDS|LINENO|BASHPID|EPOCHSECONDS|EPOCHREALTIME|HISTCMD|DIRSTACK|FUNCNAME|GROUPS|PIPESTATUS|OPTIND|OPTARG|REPLY|PPID|UID|EUID|SHLVL|BASH_*|COMP_*)
+            forget_var "$name"; return 0 ;;
+    esac
     if [ "$2" != none ]; then
         pwd1; p="$REPLY"
         if subst_vars "$val" 1 "$p" 0; then
@@ -737,7 +768,7 @@ src_one() {
     case "$1" in
         "") return 2 ;;
         /*) path="$1" ;;
-        .*|*/*) [ -n "$2" ] || return 2; path="$2/$1" ;;
+        .*|*/*) [ -n "$2" ] && [ "$REL_UNK" = 0 ] || return 2; path="$2/$1" ;;
         *) return 1 ;;
     esac
     is_sensitive_abs "$path" && return 0
@@ -1014,8 +1045,13 @@ classify() {
         stop|restart|pause) DISRUPTIVE=1 ;;
         run|create|exec)
             # `docker run`, `docker container run`, `docker compose run` ...
+            # Compose may resolve relative paths against its project
+            # directory (-f, --project-directory, or a parent folder).
             if [ -z "$group" ] || [ "$group" = "container" ]; then
+                local rel="$REL_UNK"
+                [ "$compose" = 1 ] && REL_UNK=1
                 has_privileged_flags $((i + 1)) && PRIVILEGED=1
+                REL_UNK="$rel"
             fi
             ;;
     esac
@@ -1073,19 +1109,27 @@ handle_segment() {
         view=0
     fi
 
-    CUR_VIEW=$view; CUR_SQ=$sq
+    CUR_VIEW=$view; CUR_SQ=$sq; CUR_FOREIGN=$7; REL_UNK=0
     if [ "$view" = 1 ]; then CUR_CANDS=("${C1[@]}"); CUR_CU=$CU1
     else CUR_CANDS=("${C0[@]}"); CUR_CU=$CU0; fi
     [ "$CTX_UNTRUSTED" = 1 ] && CUR_CU=1
+    [ "$CUR_FOREIGN" = 1 ] && CUR_CU=1
 
-    local seen=0
+    local seen=0 su=0
     for ((k = 0; k < ${#toks[@]}; k++)); do
         case "${ltoks[k]}" in
             docker|*/docker|docker.exe|*/docker.exe) SAW_DOCKER=1; seen=1; classify 0 $((k + 1)) ;;
             docker-compose|*/docker-compose|docker-compose.exe|*/docker-compose.exe) SAW_DOCKER=1; seen=1; classify 1 $((k + 1)) ;;
             *'$'*) [ "$seen" = 1 ] || dyn_classify "$k" ;;
-            # sudo -D DIR / --chdir: the docker after it runs elsewhere
-            -d*|--chdir*) case "${toks[k]}" in -D*|--chdir*) CUR_CU=1 ;; esac ;;
+            sudo|*/sudo|doas|*/doas) su=1 ;;
+            # The docker after these runs in another directory.
+            -execdir|-okdir) REL_UNK=1 ;;
+            --login|--chdir*) [ "$su" = 1 ] && [ "$seen" = 0 ] && REL_UNK=1 ;;
+            -[a-z]*)
+                if [ "$su" = 1 ] && [ "$seen" = 0 ]; then
+                    case "${toks[k]}" in -i*|-[A-Za-z]*i*|-D*) REL_UNK=1 ;; esac
+                fi
+                ;;
         esac
     done
 }
@@ -1106,12 +1150,12 @@ fi
 while IFS= read -r line <&3; do
     case "$line" in
         "S$TAB"*)
-            IFS="$TAB" read -r _ s_kind s_list s_pos s_chain s_sq s_mut <<< "$line"
+            IFS="$TAB" read -r _ s_kind s_list s_pos s_chain s_sq s_mut s_fo <<< "$line"
             IFS= read -r tline <&3; IFS= read -r lline <&3
             IFS="$TAB" read -ra toks <<< "$tline"
             IFS="$TAB" read -ra ltoks <<< "$lline"
             [ "${#toks[@]}" -gt 0 ] || continue
-            handle_segment "$s_kind" "$s_list" "$s_pos" "$s_chain" "$s_sq" "$s_mut"
+            handle_segment "$s_kind" "$s_list" "$s_pos" "$s_chain" "$s_sq" "$s_mut" "$s_fo"
             ;;
         "U$TAB"*) forget_var "${line#U$TAB}" ;;
         W) CU0=1; CU1=1 ;;
